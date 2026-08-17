@@ -3,7 +3,7 @@
 from brain import str2mac, mac2str
 from brain.brain_buffer import BrainBuffer
 from brain.brain_interface import BrainInterface
-from color_print import cprint, BLUE, GRAY
+from color_print import cprint, BLUE
 from datetime import datetime
 from io import BytesIO
 import logging
@@ -56,7 +56,7 @@ class AlhakamLimbInterface:
         self.tools_used: list[dict[str, Any]] = list()
 
         # mac registration tracking
-        self._registered_macs: list[str] = list()
+        self._registered_macs: set[str] = set()
 
         # initialize BrainBuffer
         self.brain_buffer = BrainBuffer()
@@ -92,12 +92,18 @@ class AlhakamLimbInterface:
 
         # wait for all MAC addresses to register
         print("Waiting for MAC addresses to register...")
-        while len(self._registered_macs) != len(
-            set(
-                list(self.config["servos"].values())
-                + list(self.config["cameras"].values())
-            )
-        ):
+        expected_macs = set(self.config["servos"].values()) | set(
+            self.config["cameras"].values()
+        )
+        registration_timeout = self.config.get("registration_timeout", 60)
+        deadline = time.time() + registration_timeout
+        while not expected_macs <= self._registered_macs:
+            if time.time() > deadline:
+                missing = sorted(expected_macs - self._registered_macs)
+                raise RuntimeError(
+                    f"Timed out after {registration_timeout}s waiting for MAC "
+                    f"addresses to register. Still missing: {missing}"
+                )
             time.sleep(0.01)
         time.sleep(5)
         print("All MAC addresses registered successfully")
@@ -133,70 +139,11 @@ class AlhakamLimbInterface:
             mac_str in self.config["cameras"].values()
             or mac_str in self.config["servos"].values()
         ):
-            self._registered_macs.append(mac_str)
+            self._registered_macs.add(mac_str)
             if self.config.get("set_slew_rate", False):
                 self.brain_interface.configure(
                     mac_str, slew_rate=self.config["slew_rate"]
                 )
-
-    def _update_robot_position(self, command: str) -> None:
-        default_intensity = 0.5
-        position_limit = 1.0
-        command_lower = command.lower().strip()
-
-        # parse movement command and clamp position to limits
-        if "move_left" in command_lower:
-            new = self.robot_position["x_axis"] - default_intensity
-            self.robot_position["x_axis"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "move_right" in command_lower:
-            new = self.robot_position["x_axis"] + default_intensity
-            self.robot_position["x_axis"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "move_up" in command_lower:
-            new = self.robot_position["y_axis"] + default_intensity
-            self.robot_position["y_axis"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "move_down" in command_lower:
-            new = self.robot_position["y_axis"] - default_intensity
-            self.robot_position["y_axis"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "rotate_left" in command_lower:
-            new = self.robot_position["z_rotation"] - default_intensity
-            self.robot_position["z_rotation"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "rotate_right" in command_lower:
-            new = self.robot_position["z_rotation"] + default_intensity
-            self.robot_position["z_rotation"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "bend_finger" in command_lower:
-            new = self.robot_position["finger_position"] - default_intensity
-            self.robot_position["finger_position"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "extend_finger" in command_lower:
-            new = self.robot_position["finger_position"] + default_intensity
-            self.robot_position["finger_position"] = max(
-                -position_limit, min(position_limit, new)
-            )
-        elif "reset_position" in command_lower:
-            self.robot_position = {
-                "x_axis": 0.0,
-                "y_axis": 0.0,
-                "z_rotation": 0.0,
-                "finger_position": 0.0,
-            }
-
-        cprint(
-            f"Position updated after command '{command}': {self.robot_position}",
-            color=GRAY,
-        )
 
     def _update_servo_position(self, mac_address: str, value: float) -> None:
         if not self.brain_interface:
@@ -519,14 +466,14 @@ class AlhakamLimbInterface:
     def task_complete(self) -> str:
         logging.info("Task completion signal received")
         self._log_tool_usage("task_complete")
-        logging.info("Resetting robot position to origin before task completion")
         self.task_completed = True
-        return "Task completed successfully - robot position reset to origin - terminating program"
+        return "Task completed successfully - terminating program"
 
     def zero_servos(self) -> None:
         # drive all servos to zero and reset position state
         for mac in self.config["servos"].values():
-            assert mac in self.config["limits"]
+            if mac not in self.config["limits"]:
+                raise ValueError(f"Servo MAC {mac} missing from 'limits' config")
             self.brain_interface.drive(mac, 0)
             time.sleep(0.1)
         time.sleep(self.config.get("sleep", 1))

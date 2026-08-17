@@ -1,4 +1,5 @@
 # brain installed manually first (only needed for ALhakami et. all Limb)
+# ffmpeg must be installed as a system package (needed for the BlueROV camera stream)
 accelerate
 compressed_tensors
 flash_attn==2.6.2
@@ -9,6 +10,7 @@ omegaconf
 openai
 opencv-python
 pillow
+pygame
 pyapriltags
 pymavlink
 pyyaml

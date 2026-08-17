@@ -22,6 +22,7 @@ class IsaacSimInterface:
         self.cameras = {}
 
         self.task_completed = False
+        self._debug = config.get("debug", True)
         self.max_instructions = config.get("max_instructions", 25)
         self._step_count = 0
         self._distances = list()
@@ -288,13 +289,6 @@ class IsaacSimInterface:
 
         self._setup_cameras()
 
-    def _task_complete(self) -> str:
-        cprint("[SIM] Task complete -- shutting down", color=BLUE, flush=True)
-        self.close()
-        import sys
-
-        sys.exit(0)
-
     def check_proximity(self) -> bool:
         distance = self.get_distance_to_target()
         if distance is None:
@@ -357,13 +351,14 @@ class IsaacSimInterface:
 
                 if rgba is not None and isinstance(rgba, np.ndarray) and rgba.size > 0:
                     rgb = rgba[:, :, :3]
-                    cprint(
-                        f"[DEBUG] {cam_name}: shape={rgb.shape}, "
-                        f"dtype={rgb.dtype}, "
-                        f"min={rgb.min()}, max={rgb.max()}",
-                        color=GRAY,
-                        flush=True,
-                    )
+                    if self._debug:
+                        cprint(
+                            f"[DEBUG] {cam_name}: shape={rgb.shape}, "
+                            f"dtype={rgb.dtype}, "
+                            f"min={rgb.min()}, max={rgb.max()}",
+                            color=GRAY,
+                            flush=True,
+                        )
                     images[cam_name] = Image.fromarray(rgb.astype(np.uint8), "RGB")
                 else:
                     cprint(
@@ -395,10 +390,11 @@ class IsaacSimInterface:
         self.current_images = images
 
         # save individual camera images for debugging
-        for cam_name, img in images.items():
-            debug_path = f"debug_{cam_name}.png"
-            img.save(debug_path)
-            cprint(f"[DEBUG] Saved {debug_path}", color=GRAY, flush=True)
+        if self._debug:
+            for cam_name, img in images.items():
+                debug_path = f"debug_{cam_name}.png"
+                img.save(debug_path)
+                cprint(f"[DEBUG] Saved {debug_path}", color=GRAY, flush=True)
 
         return images
 
@@ -406,32 +402,22 @@ class IsaacSimInterface:
         if not self.proximity_enabled:
             return None
 
-        from pxr import UsdGeom
+        from pxr import Usd, UsdGeom
 
-        # extract robot world position from the translate xform op
+        # compose the robot's world position; a local translate op would be
+        # wrong if the robot prim is nested under a transformed parent
         robot_prim = self.stage.GetPrimAtPath(self.robot_body_path)
-        xformable = UsdGeom.Xformable(robot_prim)
-
-        for op in xformable.GetOrderedXformOps():
-            if op.GetOpType() == UsdGeom.XformOp.TypeTranslate:
-                t = op.Get()
-                robot_world_pos = np.array([t[0], t[1], t[2]])
-                distance = float(
-                    np.linalg.norm(robot_world_pos - self.target_world_pos)
-                )
-                cprint(
-                    f"[PROXIMITY] robot={robot_world_pos}, distance={distance:.3f}m (threshold={self.proximity_threshold}m)",
-                    color=GRAY,
-                    flush=True,
-                )
-                return distance
-
+        xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+        robot_xform = xform_cache.GetLocalToWorldTransform(robot_prim)
+        pos = robot_xform.ExtractTranslation()
+        robot_world_pos = np.array([pos[0], pos[1], pos[2]])
+        distance = float(np.linalg.norm(robot_world_pos - self.target_world_pos))
         cprint(
-            "[PROXIMITY] could not read robot translate op",
+            f"[PROXIMITY] robot={robot_world_pos}, distance={distance:.3f}m (threshold={self.proximity_threshold}m)",
             color=GRAY,
             flush=True,
         )
-        return None
+        return distance
 
     def is_running(self) -> bool:
         if self.simulation_app is None:

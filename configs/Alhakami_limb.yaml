@@ -3,6 +3,7 @@ defaults:
     - _self_
 
 interface: "alhakami_limb"
+result_dir: "results/V2_localisation"
 
 # === hardware settings for v2.4 limb ===
 broadcast: True

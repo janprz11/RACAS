@@ -5,21 +5,66 @@ import base64
 from copy import copy, deepcopy
 from io import BytesIO
 import logging
-from multiprocessing import Lock
 import openai
 import os
 from PIL import Image
+import threading
 import torch
 import transformers
 from typing import Any
+import weakref
 
-__all__ = ["Llama1B", "Llama3B", "Llama11B", "ChatGPT41", "ChatGPT41Mini"]
+__all__ = [
+    "Llama1B",
+    "Llama3B",
+    "Llama11B",
+    "Llama11B_FP8",
+    "ChatGPT41",
+    "ChatGPT41Mini",
+    "ChatGPT55",
+    "ChatGPT56Sol",
+]
 
-_pipeline_locks: dict[int, Lock] = dict()
-_reference_counter: dict[str, int] = dict()
+_pipeline_locks: dict[int, threading.Lock] = dict()
+_reference_counter: dict[int, int] = dict()
+_registry_refs: dict[int, weakref.ref] = dict()
 
 HF_TOKEN = os.environ.get("HF_API_TOKEN", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+
+
+def _register_shared_object(obj: Any) -> tuple[int, threading.Lock]:
+    # register obj in the shared lock/refcount registry; a stale entry left
+    # by a garbage-collected object whose id() was reused is reset first
+    key = id(obj)
+    ref = _registry_refs.get(key)
+    if ref is not None and ref() is not obj:
+        _pipeline_locks.pop(key, None)
+        _reference_counter.pop(key, None)
+    if key not in _pipeline_locks:
+        _pipeline_locks[key] = threading.Lock()
+        _reference_counter[key] = 0
+    try:
+        _registry_refs[key] = weakref.ref(obj)
+    except TypeError:
+        pass  # not all objects support weak references
+    _reference_counter[key] += 1
+    return key, _pipeline_locks[key]
+
+
+def _unregister_shared_object(key: int) -> bool:
+    # decrement the refcount; True when the last reference is gone.
+    # defensive: may run at interpreter shutdown with globals torn down
+    try:
+        _reference_counter[key] -= 1
+        if _reference_counter[key] > 0:
+            return False
+        del _pipeline_locks[key]
+        del _reference_counter[key]
+        _registry_refs.pop(key, None)
+        return True
+    except Exception:
+        return False
 
 
 # alphabetical ordering within each inheritance level
@@ -75,11 +120,11 @@ class AbstractLocalLLM(AbstractLLM):
         device: Any = None,
         pipeline: transformers.Pipeline | None = None,
     ):
-        global _pipeline_locks, _reference_counter
-
         # select the device
         if device is None and pipeline is not None:
             self._device = pipeline.device
+        elif device is None and torch.cuda.device_count() == 0:
+            self._device = torch.device("cpu")
         elif device is None:
             self._device = max(
                 range(torch.cuda.device_count()),
@@ -97,13 +142,7 @@ class AbstractLocalLLM(AbstractLLM):
             self._pipeline = self._make_pipeline()
 
         # setup lock and reference counter
-        self._pipeline_id = id(self._pipeline)
-        if self._pipeline_id not in _pipeline_locks:
-            _pipeline_locks[self._pipeline_id] = Lock()
-        self._lock = _pipeline_locks[self._pipeline_id]
-        if self._pipeline_id not in _reference_counter:
-            _reference_counter[self._pipeline_id] = 0
-        _reference_counter[self._pipeline_id] += 1
+        self._pipeline_id, self._lock = _register_shared_object(self._pipeline)
 
         self.reset(system_prompt, use_history)
 
@@ -122,19 +161,17 @@ class AbstractLocalLLM(AbstractLLM):
         return response
 
     def __del__(self) -> None:
-        global _pipeline_locks, _reference_counter
-
-        # decrement reference count and free GPU memory if last reference
-        with self._lock:
-            _reference_counter[self._pipeline_id] -= 1
-            to_delete = _reference_counter[self._pipeline_id] == 0
-
-        if to_delete:
-            del _pipeline_locks[self._pipeline_id]
-            del _reference_counter[self._pipeline_id]
-            self._pipeline.model.to("cpu")
-            del self._pipeline
-            torch.cuda.empty_cache()
+        # decrement reference count and free GPU memory if last reference;
+        # guarded because __del__ may run during interpreter shutdown
+        try:
+            with self._lock:
+                to_delete = _unregister_shared_object(self._pipeline_id)
+            if to_delete:
+                self._pipeline.model.to("cpu")
+                del self._pipeline
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     @abc.abstractmethod
     def _make_pipeline(self) -> None:
@@ -191,11 +228,11 @@ class AbstractLocalVLM(AbstractVLM):
         model: Any = None,
         processor: Any = None,
     ):
-        global _pipeline_locks, _reference_counter
-
         # select the device
         if device is None and model is not None:
             self._device = model.device
+        elif device is None and torch.cuda.device_count() == 0:
+            self._device = torch.device("cpu")
         elif device is None:
             self._device = max(
                 range(torch.cuda.device_count()),
@@ -217,13 +254,7 @@ class AbstractLocalVLM(AbstractVLM):
             self._processor = self._make_processor()
 
         # setup lock and reference counter
-        self._pipeline_id = id(self._model)
-        if self._pipeline_id not in _pipeline_locks:
-            _pipeline_locks[self._pipeline_id] = Lock()
-        self._lock = _pipeline_locks[self._pipeline_id]
-        if self._pipeline_id not in _reference_counter:
-            _reference_counter[self._pipeline_id] = 0
-        _reference_counter[self._pipeline_id] += 1
+        self._pipeline_id, self._lock = _register_shared_object(self._model)
 
         self.reset(system_prompt, use_history)
 
@@ -252,20 +283,18 @@ class AbstractLocalVLM(AbstractVLM):
         return response
 
     def __del__(self) -> None:
-        global _pipeline_locks, _reference_counter
-
-        # decrement reference count and free GPU memory if last reference
-        with self._lock:
-            _reference_counter[self._pipeline_id] -= 1
-            to_delete = _reference_counter[self._pipeline_id] == 0
-
-        if to_delete:
-            del _pipeline_locks[self._pipeline_id]
-            del _reference_counter[self._pipeline_id]
-            self._model.to("cpu")
-            del self._model
-            del self._processor
-            torch.cuda.empty_cache()
+        # decrement reference count and free GPU memory if last reference;
+        # guarded because __del__ may run during interpreter shutdown
+        try:
+            with self._lock:
+                to_delete = _unregister_shared_object(self._pipeline_id)
+            if to_delete:
+                self._model.to("cpu")
+                del self._model
+                del self._processor
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     @abc.abstractmethod
     def _make_model(self) -> None:
@@ -328,21 +357,13 @@ class AbstractRemoteLLM(AbstractLLM):
         use_history: bool = True,
         client: Any = None,
     ):
-        global _pipeline_locks, _reference_counter
-
         # set up API client and register lock and reference counter
         if client is not None:
             self._client = client
         else:
             self._client = self._make_client()
 
-        self._pipeline_id = id(self._client)
-        if self._pipeline_id not in _pipeline_locks:
-            _pipeline_locks[self._pipeline_id] = Lock()
-        self._lock = _pipeline_locks[self._pipeline_id]
-        if self._pipeline_id not in _reference_counter:
-            _reference_counter[self._pipeline_id] = 0
-        _reference_counter[self._pipeline_id] += 1
+        self._pipeline_id, self._lock = _register_shared_object(self._client)
 
         self.reset(system_prompt, use_history)
 
@@ -353,23 +374,22 @@ class AbstractRemoteLLM(AbstractLLM):
             payload = copy(self._history)
         payload.append({"role": "user", "content": prompt})
 
-        with self._lock:
-            response = self._send_payload(payload, max_new_tokens=max_new_tokens)
+        # remote API clients are thread-safe and IO-bound; serializing calls
+        # here would defeat concurrent monitor queries
+        response = self._send_payload(payload, max_new_tokens=max_new_tokens)
 
         payload.append({"role": "assistant", "content": response})
         return response
 
     def __del__(self) -> None:
-        global _pipeline_locks, _reference_counter
-
-        with self._lock:
-            _reference_counter[self._pipeline_id] -= 1
-            to_delete = _reference_counter[self._pipeline_id] == 0
-
-        if to_delete:
-            del _pipeline_locks[self._pipeline_id]
-            del _reference_counter[self._pipeline_id]
-            del self._client
+        # guarded because __del__ may run during interpreter shutdown
+        try:
+            with self._lock:
+                to_delete = _unregister_shared_object(self._pipeline_id)
+            if to_delete:
+                del self._client
+        except Exception:
+            pass
 
     @abc.abstractmethod
     def _make_client(self) -> None:
@@ -422,20 +442,12 @@ class AbstractRemoteVLM(AbstractVLM):
         use_history: bool = True,
         client: Any = None,
     ):
-        global _pipeline_locks, _reference_counter
-
         if client is not None:
             self._client = client
         else:
             self._client = self._make_client()
 
-        self._pipeline_id = id(self._client)
-        if self._pipeline_id not in _pipeline_locks:
-            _pipeline_locks[self._pipeline_id] = Lock()
-        self._lock = _pipeline_locks[self._pipeline_id]
-        if self._pipeline_id not in _reference_counter:
-            _reference_counter[self._pipeline_id] = 0
-        _reference_counter[self._pipeline_id] += 1
+        self._pipeline_id, self._lock = _register_shared_object(self._client)
 
         self.reset(system_prompt, use_history)
 
@@ -455,8 +467,9 @@ class AbstractRemoteVLM(AbstractVLM):
             payload[-1]["content"].append({"type": "image", "image": image})
         payload[-1]["content"].append({"type": "text", "text": prompt})
 
-        with self._lock:
-            response = self._send_payload(payload, max_new_tokens=max_new_tokens)
+        # remote API clients are thread-safe and IO-bound; serializing calls
+        # here would defeat concurrent monitor queries
+        response = self._send_payload(payload, max_new_tokens=max_new_tokens)
 
         payload.append(
             {"role": "assistant", "content": [{"type": "text", "text": response}]}
@@ -464,16 +477,14 @@ class AbstractRemoteVLM(AbstractVLM):
         return response
 
     def __del__(self) -> None:
-        global _pipeline_locks, _reference_counter
-
-        with self._lock:
-            _reference_counter[self._pipeline_id] -= 1
-            to_delete = _reference_counter[self._pipeline_id] == 0
-
-        if to_delete:
-            del _pipeline_locks[self._pipeline_id]
-            del _reference_counter[self._pipeline_id]
-            del self._client
+        # guarded because __del__ may run during interpreter shutdown
+        try:
+            with self._lock:
+                to_delete = _unregister_shared_object(self._pipeline_id)
+            if to_delete:
+                del self._client
+        except Exception:
+            pass
 
     @abc.abstractmethod
     def _make_client(self) -> None:
@@ -526,7 +537,8 @@ class AbstractRemoteVLM(AbstractVLM):
 class AbstractChatGPT(AbstractRemoteVLM):
 
     def _make_client(self) -> openai.OpenAI:
-        return openai.OpenAI(api_key=OPENAI_API_KEY)
+        # the SDK retries 429/5xx/timeouts with exponential backoff
+        return openai.OpenAI(api_key=OPENAI_API_KEY, timeout=120.0, max_retries=5)
 
     def _send_payload(
         self, payload: list[dict[str, Any]], max_new_tokens: int = 256
@@ -581,7 +593,13 @@ class AbstractChatGPT(AbstractRemoteVLM):
             messages=messages,
             max_completion_tokens=max_new_tokens,
         )
-        return response.choices[0].message.content
+        content = response.choices[0].message.content
+        if content is None:
+            raise RuntimeError(
+                "OpenAI returned no content "
+                f"(finish_reason={response.choices[0].finish_reason})"
+            )
+        return content
 
 
 class AbstractLlamaLLM(AbstractLocalLLM):
@@ -653,6 +671,20 @@ class ChatGPT41Mini(AbstractChatGPT):
     @property
     def MODEL_ID(self) -> str:
         return "OpenAI/gpt-4.1-mini"
+
+
+class ChatGPT55(AbstractChatGPT):
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "OpenAI/gpt-5.5"
+
+
+class ChatGPT56Sol(AbstractChatGPT):
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "OpenAI/gpt-5.6-sol"
 
 
 class Llama1B(AbstractLlamaLLM):

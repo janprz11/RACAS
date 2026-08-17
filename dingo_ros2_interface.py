@@ -33,6 +33,8 @@ class DingoROS2Interface:
         self._running = False
         self._frame_lock = threading.Lock()
         self._latest_frames: dict[str, np.ndarray] = {}
+        self._frame_times: dict[str, float] = {}
+        self._warned_encodings: set[str] = set()
 
         # read configurable parameters from config
         self.cmd_vel_topic = config.get("ros2_cmd_vel_topic", "/cmd_vel")
@@ -40,6 +42,7 @@ class DingoROS2Interface:
         self.angular_speed = config.get("ros2_angular_speed", 0.3)
         self.action_duration = config.get("ros2_action_duration", 2.0)
         self.camera_topics = config.get("ros2_camera_topics", {})
+        self.fresh_frame_timeout = config.get("ros2_fresh_frame_timeout", 5.0)
 
         # initialize ROS2
         rclpy.init()
@@ -81,6 +84,7 @@ class DingoROS2Interface:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             with self._frame_lock:
                 self._latest_frames[cam_name] = frame
+                self._frame_times[cam_name] = time.time()
 
     def _make_twist_stamped(self, linear_x: float, angular_z: float) -> Any:
         msg = self._twist_stamped_cls()
@@ -102,10 +106,20 @@ class DingoROS2Interface:
         elif encoding in ("mono8",):
             channels = 1
         else:
+            if encoding not in self._warned_encodings:
+                self._warned_encodings.add(encoding)
+                print(
+                    f"Warning: unknown image encoding '{encoding}' from "
+                    f"'{cam_name}', assuming 3 channels",
+                    flush=True,
+                )
             channels = 3  # fallback
 
-        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape(
-            msg.height, msg.width, channels
+        # respect the row stride (msg.step may include padding)
+        frame = (
+            np.frombuffer(msg.data, dtype=np.uint8)
+            .reshape(msg.height, msg.step)[:, : msg.width * channels]
+            .reshape(msg.height, msg.width, channels)
         )
 
         # convert BGR variants to RGB
@@ -121,6 +135,7 @@ class DingoROS2Interface:
 
         with self._frame_lock:
             self._latest_frames[cam_name] = frame
+            self._frame_times[cam_name] = time.time()
 
     def _setup_camera_subscribers(self) -> None:
         from sensor_msgs.msg import CompressedImage as CompressedImageMsg
@@ -161,6 +176,29 @@ class DingoROS2Interface:
 
         while self._running and rclpy.ok():
             rclpy.spin_once(self.node, timeout_sec=0.05)
+
+    def _wait_for_fresh_frames(self, after: float) -> None:
+        # block until every camera has a frame newer than `after`, bounded
+        # by fresh_frame_timeout; stale cameras keep their last frame
+        if not self.camera_topics:
+            return
+
+        deadline = time.time() + self.fresh_frame_timeout
+        while time.time() < deadline:
+            with self._frame_lock:
+                stale = [
+                    cam
+                    for cam in self.camera_topics
+                    if self._frame_times.get(cam, 0.0) <= after
+                ]
+            if not stale:
+                return
+            time.sleep(0.05)
+        print(
+            f"Warning: timed out waiting for fresh frames from {stale}; "
+            "using last available frames",
+            flush=True,
+        )
 
     def _wait_for_cameras(self) -> None:
         if not self.camera_topics:
@@ -275,13 +313,9 @@ class DingoROS2Interface:
             flush=True,
         )
 
-        # clear cached frames so next get_camera_images returns a
-        # frame captured after the robot has stopped moving
-        with self._frame_lock:
-            self._latest_frames.clear()
-
-        # wait for fresh frames to arrive
-        self._wait_for_cameras()
+        # wait for frames captured after the robot has stopped moving;
+        # keeps the last frames as a fallback instead of clearing them
+        self._wait_for_fresh_frames(after=time.time())
 
         return label
 

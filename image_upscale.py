@@ -17,7 +17,7 @@ CAMERA_WIDTH: int = 96
 MODEL_4X: str = "caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr"
 MODEL_2X: str = "caidas/swin2SR-classical-sr-x2-64"
 
-# standard VLM input size
+# standard VLM input size as (width, height)
 STANDARD_SIZE: tuple[int, int] = (512, 512)
 
 
@@ -134,9 +134,9 @@ def upscale_image(
     upscaled = _run_sr_pass(image, model_4x, processor_4x)
     # pass 2: 2x classical SR (e.g. 384 -> 768)
     upscaled = _run_sr_pass(upscaled, model_2x, processor_2x)
-    # downscale to target (e.g. 768 -> 512)
+    # downscale to target (e.g. 768 -> 512); PIL expects (width, height)
     upscaled = upscaled.resize(
-        (target_size[1], target_size[0]),
+        (target_size[0], target_size[1]),
         Image.Resampling.LANCZOS,
     )
     # enhance edges

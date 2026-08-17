@@ -2,12 +2,12 @@
 
 from backbone import *
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
+from concurrent.futures import ThreadPoolExecutor
 from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
 import os
 from parse_robot_description import parse_sdf, format_for_llm
 from PIL import Image, ImageFile
 import re
-import time
 from typing import Any
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -45,13 +45,20 @@ class Mindstorm:
         # build pipelines
 
         # select the model class based on config
-        if config["model"] == "ChatGPT":
-            model = ChatGPT41
-        elif config["model"] == "Llama11B":
-            model = Llama11B
-        else:
-            assert config["model"] == "SmolVLM2"
-            model = SmolVLM2
+        available_models = {
+            "ChatGPT": ChatGPT41,
+            "ChatGPT55": ChatGPT55,
+            "ChatGPT56Sol": ChatGPT56Sol,
+            "Llama11B": Llama11B,
+            "Llama11B_FP8": Llama11B_FP8,
+        }
+        try:
+            model = available_models[config["model"]]
+        except KeyError:
+            raise ValueError(
+                f"Unknown model: {config['model']}. "
+                f"Options: {sorted(available_models)}"
+            )
 
         self.pipeline = model(
             use_history=False,
@@ -75,7 +82,11 @@ class Mindstorm:
         self.environment_memory = "Unknown environment."
         self.react_history = "0. Reset position.\n"
         self.react_step = 0
-        self.full_history = []
+
+        # background memory updates: a single worker preserves event ordering
+        # and is the sole writer of environment_memory
+        self._memory_executor = ThreadPoolExecutor(max_workers=1)
+        self._pending_memory_futures = []
 
         # set externally by the interface via run.py
         self.robot_position_str = "Position tracking not available."
@@ -93,7 +104,7 @@ class Mindstorm:
             user_query="",
         )
         self.pipeline.reset(
-            system_prompt=self.controller_system_prompt,
+            system_prompt=system_prompt,
             use_history=True,
         )
 
@@ -138,6 +149,10 @@ class Mindstorm:
         if query is None:
             query = self.default_query
 
+        # join any in-flight memory updates before building the prompt; in
+        # practice they finished while the robot was executing the command
+        self._wait_for_memory_updates()
+
         # rebuild the system prompt with current memory and context
         updated_system_prompt = self.controller_system_prompt.format(
             robot_description=self.robot_description,
@@ -153,7 +168,9 @@ class Mindstorm:
         monitor_prompt = self.pipeline(
             self.controller_to_monitor_prompt, max_new_tokens=8192
         )
-        monitor_responses = list()
+        # query all monitors concurrently; each owns its pipeline clone and
+        # runs statelessly, so the calls are independent
+        active_monitors = []
         for name, monitor in self.monitors.items():
             sim_image = self.simulation_images.get(name)
             if sim_image is None and monitor.current_image is None:
@@ -162,10 +179,25 @@ class Mindstorm:
                     color=GRAY,
                 )
                 continue
-            response = monitor(
-                monitor_prompt, image=sim_image, n_runs=self.n_monitor_runs
+            active_monitors.append((name, monitor, sim_image))
+
+        monitor_responses = list()
+        if active_monitors:
+            max_workers = self.config.get(
+                "max_parallel_monitors", len(active_monitors)
             )
-            monitor_responses.append(f"{name}: " + response)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(
+                        monitor,
+                        monitor_prompt,
+                        image=sim_image,
+                        n_runs=self.n_monitor_runs,
+                    )
+                    for _, monitor, sim_image in active_monitors
+                ]
+                for (name, _, _), future in zip(active_monitors, futures):
+                    monitor_responses.append(f"{name}: " + future.result())
 
         # aggregate responses and generate final output
         monitor_responses_str = "\n".join(monitor_responses)
@@ -181,11 +213,10 @@ class Mindstorm:
         # extract the command from <result> tags in the response
         result_match = re.search(r"<result>(.*?)</result>", full_response, re.DOTALL)
         if not result_match:
-            result_match = re.search(
-                r"<result>(.*?)</result>", full_response, re.DOTALL
+            raise ValueError(
+                "No <result> tags found in the controller response. "
+                f"Response started with: {full_response[:500]!r}"
             )
-            if not result_match:
-                raise ValueError("No <result> or <result> tags found in the response.")
         response = result_match.group(1).strip()
         if thinking_content:
             cprint(f"Controller reasoning: {thinking_content}", color=YELLOW)
@@ -197,18 +228,12 @@ class Mindstorm:
             f"Monitor Responses: {monitor_responses_str} \n "
             f"Control Command: {response}\n"
         )
-        self.full_history.append(current_item)
 
         self.react_step += 1
         self.react_history = self.react_history + f"{self.react_step}. {response}\n"
 
+        # queued in the background; joined at the start of the next call
         self._update_memory(current_item)
-        cprint("================================================", color=MAGENTA)
-        cprint(
-            "Environment Memory Updated:",
-            self.environment_memory,
-            color=MAGENTA,
-        )
 
         self.last_interaction = {
             "query": query,
@@ -216,6 +241,7 @@ class Mindstorm:
             "monitor_responses": monitor_responses,
             "thinking_content": thinking_content,
             "command": response,
+            # may lag one step behind while the background update runs
             "environment_memory": self.environment_memory,
         }
 
@@ -248,25 +274,54 @@ class Mindstorm:
             parser_prompt = infile.read()
 
         formatted_prompt = parser_prompt.format(description=detailed_description)
-        simplified_description = temp_pipeline(formatted_prompt)
+        simplified_description = temp_pipeline(formatted_prompt, max_new_tokens=2048)
 
         return simplified_description
 
+    def _run_memory_update(self, current_item: str) -> None:
+        # runs on the memory worker thread; sole writer of environment_memory.
+        # a failed curation keeps the previous memory instead of killing the run
+        try:
+            # skip LLM curation, append raw input directly
+            if not self.config.get("curate_memory", True):
+                self.environment_memory += current_item
+                return
+
+            input_prompt = self.memory_update_prompt.format(
+                current_memory=self.environment_memory, current_item=current_item
+            )
+            updated_memory = self.memory_pipeline(input_prompt, max_new_tokens=8192)
+            self.environment_memory = updated_memory
+            cprint("================================================", color=MAGENTA)
+            cprint(
+                "Environment Memory Updated:",
+                self.environment_memory,
+                color=MAGENTA,
+            )
+        except Exception as e:
+            cprint(
+                f"Memory update failed; keeping previous memory: {e}",
+                color=MAGENTA,
+            )
+
     def _update_memory(self, current_item: str) -> None:
-        # update environment memory via the curator LLM or raw append
+        # queue the update on the background worker; the result is only
+        # needed once the next step's system prompt is built
         if not hasattr(self, "memory_curator_prompt"):
             return
-
-        # skip LLM curation, append raw input directly
-        if not self.config.get("curate_memory", True):
-            self.environment_memory += current_item
-            return
-
-        input_prompt = self.memory_update_prompt.format(
-            current_memory=self.environment_memory, current_item=current_item
+        self._pending_memory_futures.append(
+            self._memory_executor.submit(self._run_memory_update, current_item)
         )
-        updated_memory = self.memory_pipeline(input_prompt, max_new_tokens=8192)
-        self.environment_memory = updated_memory
+
+    def _wait_for_memory_updates(self) -> None:
+        for future in self._pending_memory_futures:
+            future.result()
+        self._pending_memory_futures.clear()
+
+    def close(self) -> None:
+        # flush queued memory updates so trailing events are still curated
+        self._wait_for_memory_updates()
+        self._memory_executor.shutdown(wait=True)
 
     def get_all_current_images(self) -> list[Image.Image | None]:
         return [monitor.get_current_image() for monitor in self.monitors.values()]
@@ -345,24 +400,34 @@ class Monitor:
         image: Image.Image | None = None,
         n_runs: int = 3,
     ) -> str:
-        time.sleep(0.5)
         self._update_image(image=image)
 
-        # upscale the final image once before sending to the VLM
-        if self.upscale_models is not None and self.current_image is not None:
+        # upscale into a local copy; current_image keeps the raw frame so a
+        # camera dropout never re-upscales an already-upscaled image
+        image_for_vlm = self.current_image
+        if self.upscale_models is not None and image_for_vlm is not None:
             model_4x, processor_4x, model_2x, processor_2x = self.upscale_models
-            self.current_image = upscale_image(
-                self.current_image,
+            image_for_vlm = upscale_image(
+                image_for_vlm,
                 model_4x,
                 processor_4x,
                 model_2x,
                 processor_2x,
             )
 
-        responses = []
-        for i in range(n_runs):
-            response = self.pipeline(prompt, self.current_image, max_new_tokens=8192)
-            responses.append(response)
+        # sample the pipeline; runs are stateless (use_history=False) so
+        # multiple samples can be taken concurrently
+        if n_runs > 1:
+            with ThreadPoolExecutor(max_workers=n_runs) as executor:
+                futures = [
+                    executor.submit(
+                        self.pipeline, prompt, image_for_vlm, max_new_tokens=8192
+                    )
+                    for _ in range(n_runs)
+                ]
+                responses = [future.result() for future in futures]
+        else:
+            responses = [self.pipeline(prompt, image_for_vlm, max_new_tokens=8192)]
 
         # aggregate multiple responses via a meta-analysis prompt
         if n_runs > 1:

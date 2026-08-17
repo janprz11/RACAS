@@ -1,13 +1,13 @@
 # === algorithm defaults ===
 algorithm: "mindstorm"                            # algorithm to use; "mindstorm" or "mindstorm_random"
-model: "ChatGPT"                                  # model to use; ["Llama1B", "Llama3B", "Llama11B", "ChatGPT"]
+model: "ChatGPT56Sol"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8"]
 runtime: 120                                      # time to run for in minutes
 sleep: 1                                          # time to sleep for between actions
 num_episodes: 100                                 # number of episodes to run
 n_monitor_runs: 1                                 # number of monitor runs per step
 save_step_counts: False                           # toggles saving the steps per episode
 save_logs: False                                  # toggles saving run logs (JSONL, CSV, images)
-use_wandb: False                                  # toggles logging to wandb
+debug: True                                       # toggles per-step debug image saves and prints
 log_level: "INFO"                                 # how verbose the logging should be
 
 # === prompt file defaults ===

@@ -34,6 +34,9 @@ class BlueROVInterface:
         self._frame_lock = threading.Lock()
         self._active_command = False
         self._command_lock = threading.Lock()
+        # serializes writes to the mavlink connection; pymavlink is not
+        # thread-safe and the heartbeat, idle, and command threads all send
+        self._mav_lock = threading.Lock()
 
         # read configurable parameters from config
         self.connection_string = config.get("rov_connection", "udpin:0.0.0.0:14550")
@@ -64,7 +67,8 @@ class BlueROVInterface:
         print("BlueROV interface initialized", flush=True)
 
     def _arm(self) -> None:
-        self.conn.arducopter_arm()
+        with self._mav_lock:
+            self.conn.arducopter_arm()
         self.conn.motors_armed_wait()
         cprint("ROV armed", color=BLUE, flush=True)
 
@@ -102,6 +106,7 @@ class BlueROVInterface:
             stderr=subprocess.DEVNULL,
             bufsize=frame_bytes * 2,
         )
+        self._ffmpeg_proc = proc
 
         while self._running:
             raw = proc.stdout.read(frame_bytes)
@@ -144,19 +149,21 @@ class BlueROVInterface:
         )
 
     def _disarm(self) -> None:
-        self.conn.arducopter_disarm()
+        with self._mav_lock:
+            self.conn.arducopter_disarm()
         self.conn.motors_disarmed_wait()
         cprint("ROV disarmed", color=BLUE, flush=True)
 
     def _heartbeat_loop(self) -> None:
         while self._running:
-            self.conn.mav.heartbeat_send(
-                mavutil.mavlink.MAV_TYPE_GCS,
-                mavutil.mavlink.MAV_AUTOPILOT_INVALID,
-                0,
-                0,
-                0,
-            )
+            with self._mav_lock:
+                self.conn.mav.heartbeat_send(
+                    mavutil.mavlink.MAV_TYPE_GCS,
+                    mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                    0,
+                    0,
+                    0,
+                )
             time.sleep(0.5)
 
     def _idle_loop(self) -> None:
@@ -164,14 +171,15 @@ class BlueROVInterface:
             with self._command_lock:
                 active = self._active_command
             if not active:
-                self.conn.mav.manual_control_send(
-                    self.conn.target_system,
-                    0,
-                    0,
-                    500,  # neutral vertical
-                    0,
-                    0,
-                )
+                with self._mav_lock:
+                    self.conn.mav.manual_control_send(
+                        self.conn.target_system,
+                        0,
+                        0,
+                        500,  # neutral vertical
+                        0,
+                        0,
+                    )
             time.sleep(0.5)
 
     def _send_manual_control(
@@ -186,31 +194,34 @@ class BlueROVInterface:
             end_time = time.time() + duration
 
             while time.time() < end_time:
-                self.conn.mav.manual_control_send(
-                    self.conn.target_system,
-                    x,
-                    y,
-                    z,
-                    r,
-                    0,
-                )
+                with self._mav_lock:
+                    self.conn.mav.manual_control_send(
+                        self.conn.target_system,
+                        x,
+                        y,
+                        z,
+                        r,
+                        0,
+                    )
                 time.sleep(interval)
 
             # send zero thrust to stop
-            self.conn.mav.manual_control_send(
-                self.conn.target_system,
-                0,
-                0,
-                500,  # neutral vertical in stabilize
-                0,
-                0,
-            )
+            with self._mav_lock:
+                self.conn.mav.manual_control_send(
+                    self.conn.target_system,
+                    0,
+                    0,
+                    500,  # neutral vertical in stabilize
+                    0,
+                    0,
+                )
         finally:
             with self._command_lock:
                 self._active_command = False
 
     def _set_flight_mode(self) -> None:
-        self.conn.set_mode(DEPTH_HOLD_MODE)
+        with self._mav_lock:
+            self.conn.set_mode(DEPTH_HOLD_MODE)
         cprint("Flight mode set to Depth Hold", color=BLUE, flush=True)
 
     def _start_camera(self) -> None:
@@ -251,6 +262,19 @@ class BlueROVInterface:
             self._disarm()
         except Exception as e:
             print(f"Warning: disarm failed: {e}", flush=True)
+
+        # terminate ffmpeg so the camera thread's blocking read unblocks
+        proc = getattr(self, "_ffmpeg_proc", None)
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception as e:
+                print(f"Warning: ffmpeg shutdown failed: {e}", flush=True)
+        camera_thread = getattr(self, "_camera_thread", None)
+        if camera_thread is not None:
+            camera_thread.join(timeout=2)
+
         print("BlueROV interface closed", flush=True)
 
     def execute_command(self, command: str) -> str:

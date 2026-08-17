@@ -2,7 +2,6 @@
 
 import csv
 import numpy as np
-import os
 from PIL import Image
 from typing import Any
 
@@ -23,6 +22,12 @@ class BlackjackInterface:
         self.reward_list = list()
         self.current_episode_hits = 0
         self.current_episode_sticks = 0
+
+        # running totals for the csv Average row
+        self._episode_count = 0
+        self._hits_sum = 0
+        self._sticks_sum = 0
+        self._score_sum = 0.0
 
         # csv logging
         self.csv_filename = config.get("episode_csv_file", "blackjack_episodes.csv")
@@ -72,18 +77,18 @@ class BlackjackInterface:
         self._needs_reset = False
 
     def close(self) -> None:
-        # compute and append per-column averages to the csv
-        if os.path.exists(self.csv_filename):
-            import pandas as pd
-
-            df = pd.read_csv(self.csv_filename)
-            if not df.empty:
-                avg_hits = df["hits"].mean()
-                avg_sticks = df["sticks"].mean()
-                avg_scores = df["episode_score"].mean()
-                with open(self.csv_filename, "a", newline="") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(["Average", avg_hits, avg_sticks, avg_scores])
+        # append per-column averages to the csv from the running totals
+        if self._episode_count > 0:
+            with open(self.csv_filename, "a", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(
+                    [
+                        "Average",
+                        self._hits_sum / self._episode_count,
+                        self._sticks_sum / self._episode_count,
+                        self._score_sum / self._episode_count,
+                    ]
+                )
 
         self.env.close()
 
@@ -103,8 +108,9 @@ class BlackjackInterface:
             action = 0
             self.current_episode_sticks += 1
         else:
+            # do not step the env on an unparseable action; let the LLM retry
             print(f"Invalid action in response: {command}")
-            action = 2
+            return f"Invalid action: {command!r}. Respond with 'hit' or 'stick'."
 
         # step the environment and format the new state
         obs, reward, terminated, truncated, info = self.env.step(action)
@@ -139,7 +145,7 @@ class BlackjackInterface:
                 "keep_history": True,
             }
 
-            # write csv row
+            # write csv row and update running totals
             with open(self.csv_filename, "a", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(
@@ -150,6 +156,10 @@ class BlackjackInterface:
                         reward,
                     ]
                 )
+            self._episode_count += 1
+            self._hits_sum += self.current_episode_hits
+            self._sticks_sum += self.current_episode_sticks
+            self._score_sum += reward
 
             self._needs_reset = True
 

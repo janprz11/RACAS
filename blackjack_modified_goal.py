@@ -87,11 +87,10 @@ class BlackjackEnv(gym.Env):
 
     def render(self) -> np.ndarray | None:
         if self.render_mode is None:
-            assert self.spec is not None
             gym.logger.warn(
                 "You are calling render method without specifying any render mode. "
                 "You can specify the render_mode at initialization, "
-                f'e.g. gym.make("{self.spec.id}", render_mode="rgb_array")'
+                'e.g. BlackjackEnv(render_mode="rgb_array")'
             )
             return
 
@@ -249,8 +248,8 @@ class BlackjackEnv(gym.Env):
                 reward = 0.0
         else:  # stick: play out the dealers hand and score
             terminated = True
-            player_score = score(self.player)
-            while score(self.dealer) <= player_score and score(self.dealer) < 38:
+            # dealer stands on 38+ (the hits-to-17 rule scaled to a goal of 42)
+            while score(self.dealer) < 38:
                 self.dealer.append(draw_card(self.np_random))
                 if is_bust(self.dealer):
                     break

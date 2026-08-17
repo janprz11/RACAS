@@ -22,22 +22,17 @@ import os
 from PIL import Image
 import pyapriltags
 import random
+import re
 import subprocess
 import time
-import torch
 from typing import Any
-import wandb
 import warnings
 
 TAG_ID = 29
 
-# disable all logging
-logging.basicConfig(level=logging.CRITICAL)
-logging.getLogger().setLevel(logging.CRITICAL)
-for name in logging.root.manager.loggerDict:
-    logging.getLogger(name).setLevel(logging.CRITICAL)
-    logging.getLogger(name).propagate = False
-    logging.getLogger(name).disabled = True
+# silence noisy third-party loggers only; project logging is controlled by
+# the log_level config in main()
+logging.basicConfig(level=logging.WARNING)
 for name in (
     "openai",
     "openai._base_client",
@@ -100,14 +95,12 @@ class Brain:
 
     def _can_see_tag(self) -> bool:
         # stitch camera images and detect april tags in the grayscale frame
-        camera_states = [1, 1, 1, 1]
-        camera_tensor = torch.tensor(camera_states, dtype=torch.float32)
-        camera_tensor /= camera_tensor.sum()
         self.update_images()
-        stitched_img = self.stich_images(upscale=False)
+        stitched_img = self.stitch_images(upscale=False)
 
-        stitched_img.save("debug_stitched_image.png")
-        cprint("Saved stitched image to debug_stitched_image.png", color=GRAY)
+        if self.config.get("debug", True):
+            stitched_img.save("debug_stitched_image.png")
+            cprint("Saved stitched image to debug_stitched_image.png", color=GRAY)
 
         grayscale_img = stitched_img.convert("L")
         tags = self.at_detector.detect(
@@ -154,71 +147,76 @@ class Brain:
             jsonl_path = os.path.join(run_log_dir, "run.jsonl")
             cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
 
+        debug = self.config.get("debug", True)
+
         # main control loop; runs until task completes or runtime expires
-        while (
-            not self.interface.task_completed
-            and time.time() - start_time < 60 * self.config["runtime"]
-        ):
+        try:
+            while (
+                not self.interface.task_completed
+                and time.time() - start_time < 60 * self.config["runtime"]
+            ):
 
-            global_step += 1
+                global_step += 1
 
-            time.sleep(self.config.get("sleep", 0))
+                # update images and create debug stitched image before mindstorm decision
+                self.update_images()
+                if debug or save_logs:
+                    stitched_img = self.stitch_images()
+                if debug:
+                    stitched_img.save("debug_stitched_image.png")
+                    cprint(
+                        "Updated debug_stitched_image.png before mindstorm decision",
+                        color=GRAY,
+                    )
 
-            # update images and create debug stitched image before mindstorm decision
-            self.update_images()
-            stitched_img = self.stich_images()
-            stitched_img.save("debug_stitched_image.png")
-            cprint(
-                "Updated debug_stitched_image.png before mindstorm decision",
-                color=GRAY,
-            )
+                # save log image immediately so it is on disk even if the program is interrupted
+                if save_logs:
+                    iter_image_name = f"iter_{global_step:03d}.png"
+                    stitched_img.save(os.path.join(run_log_dir, iter_image_name))
 
-            # save log image immediately so it is on disk even if the program is interrupted
-            if save_logs:
-                iter_image_name = f"iter_{global_step:03d}.png"
-                stitched_img.save(os.path.join(run_log_dir, iter_image_name))
+                mindstorm.set_simulation_images(self.current_images)
 
-            mindstorm.set_simulation_images(self.current_images)
+                # update robot position string and run the mindstorm pipeline
+                get_pos = getattr(self.interface, "get_robot_position_str", None)
+                if get_pos is not None:
+                    mindstorm.robot_position_str = get_pos()
 
-            # update robot position string and run the mindstorm pipeline
-            get_pos = getattr(self.interface, "get_robot_position_str", None)
-            if get_pos is not None:
-                mindstorm.robot_position_str = get_pos()
+                response = mindstorm()
+                tokens = response.split()
+                if not tokens:
+                    raise ValueError(
+                        f"Controller returned an empty command: {response!r}"
+                    )
+                command = tokens[-1]
+                result = self.interface.execute_command(command)
 
-            response = mindstorm()
-            command = response.split()[-1]
-            result = self.interface.execute_command(command)
+                # forward pending interface events to mindstorm memory
+                get_events = getattr(self.interface, "get_pending_events", None)
+                if get_events is not None:
+                    for event in get_events():
+                        mindstorm.update_memory_with_event(event)
 
-            # forward pending interface events to mindstorm memory
-            get_events = getattr(self.interface, "get_pending_events", None)
-            if get_events is not None:
-                for event in get_events():
-                    mindstorm.update_memory_with_event(event)
+                # write iteration data to the JSONL run log
+                if save_logs:
+                    entry = {
+                        "iteration": global_step,
+                        "timestamp": datetime.now().isoformat(),
+                        "command": command,
+                        "execution_result": result if result else "Command executed",
+                        "image": iter_image_name,
+                    }
+                    entry.update(mindstorm.last_interaction)
+                    with open(jsonl_path, "a") as f:
+                        f.write(json.dumps(entry) + "\n")
 
-            execution_info = {
-                "type": "command_execution",
-                "command": command,
-                "result": result if result else "Command executed",
-            }
+                if self.interface.task_completed:
+                    logging.info("Task completion detected - terminating program")
+                    break
 
-            # write iteration data to the JSONL run log
-            if save_logs:
-                entry = {
-                    "iteration": global_step,
-                    "timestamp": datetime.now().isoformat(),
-                    "command": command,
-                    "execution_result": result if result else "Command executed",
-                    "image": iter_image_name,
-                }
-                entry.update(mindstorm.last_interaction)
-                with open(jsonl_path, "a") as f:
-                    f.write(json.dumps(entry) + "\n")
-
-            if self.interface.task_completed:
-                logging.info("Task completion detected - terminating program")
-                break
-
-            time.sleep(self.config.get("sleep", 0))
+                time.sleep(self.config.get("sleep", 0))
+        finally:
+            # flush queued background memory updates
+            mindstorm.close()
 
         # write distance log if interface supports it
         if save_logs:
@@ -241,10 +239,16 @@ class Brain:
         # log run outcome to csv
         elapsed = time.time() - start_time
         outcome = "completed" if self.interface.task_completed else "timeout"
+
+        # per-case results directory (override with 'result_dir' in config)
+        result_dir = self.config.get(
+            "result_dir", os.path.join("results", self.config["interface"])
+        )
+
         if save_logs:
             run_log_file = self.config.get(
                 "run_log_file",
-                "results/V2_localisation/mindstorm_run_log.csv",
+                os.path.join(result_dir, "mindstorm_run_log.csv"),
             )
             csv_log_dir = os.path.dirname(run_log_file)
             if csv_log_dir:
@@ -292,26 +296,31 @@ class Brain:
             )
 
         # save final stitched images with run number
-        result_dir = "results/V2_localisation"
         os.makedirs(result_dir, exist_ok=True)
-        existing = [
-            f
+        indices = [
+            int(m.group(1))
             for f in os.listdir(result_dir)
-            if f.startswith("debug_stitched_image_run_") and f.endswith(".png")
+            if (m := re.match(r"debug_stitched_image_run_(\d+)", f))
         ]
-        run_number = len(existing) // 2 + 1
+        run_number = max(indices, default=0) + 1
         raw_path = os.path.join(
             result_dir, f"debug_stitched_image_run_{run_number}.png"
         )
-        self.stich_images(upscale=False).save(raw_path)
+        self.stitch_images(upscale=False).save(raw_path)
         cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
-        upscaled_path = os.path.join(
-            result_dir,
-            f"debug_stitched_image_run_{run_number}_upscaled.png",
-        )
-        self.stich_images(upscale=True).save(upscaled_path)
-        cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
+        # the upscaled variant only differs when upscaling is actually enabled
+        if (
+            self.config.get("upscale_images", False)
+            and self.config.get("interface") != "isaac_sim"
+        ):
+            upscaled_path = os.path.join(
+                result_dir,
+                f"debug_stitched_image_run_{run_number}_upscaled.png",
+            )
+            self.stitch_images(upscale=True).save(upscaled_path)
+            cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
 
+        step_counts.append(global_step)
         if self.config["save_step_counts"]:
             np.save(self.config["step_counts_outfile"], step_counts)
 
@@ -338,57 +347,63 @@ class Brain:
             jsonl_path = os.path.join(run_log_dir, "run.jsonl")
             cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
 
+        debug = self.config.get("debug", True)
+
         # execute random commands for up to max_steps iterations
         global_step = 0
-        for step in range(1, max_steps + 1):
-            global_step = step
+        try:
+            for step in range(1, max_steps + 1):
+                global_step = step
 
-            time.sleep(1)
+                self.update_images()
+                if debug or save_logs:
+                    stitched_img = self.stitch_images()
+                if debug:
+                    stitched_img.save("debug_stitched_image.png")
 
-            self.update_images()
-            stitched_img = self.stich_images()
-            stitched_img.save("debug_stitched_image.png")
-
-            command = random.choice(tool_names)
-            cprint(
-                f"[RANDOM] step {step}/{max_steps}: {command}",
-                color=YELLOW,
-                flush=True,
-            )
-            result = self.interface.execute_command(command)
-
-            mindstorm.set_simulation_images(self.current_images)
-            get_pos = getattr(self.interface, "get_robot_position_str", None)
-            if get_pos is not None:
-                mindstorm.robot_position_str = get_pos()
-
-            # run full LLM pipeline (monitors + controller)
-            controller_response = mindstorm()
-            cprint(f"Controller response: {controller_response}", color=GRAY)
-
-            if save_logs:
-                iter_image_name = f"iter_{step:03d}.png"
-                stitched_img.save(os.path.join(run_log_dir, iter_image_name))
-                entry = {
-                    "iteration": step,
-                    "timestamp": datetime.now().isoformat(),
-                    "random_command": command,
-                    "execution_result": result if result else "Command executed",
-                    "controller_response": controller_response,
-                    "image": iter_image_name,
-                }
-                with open(jsonl_path, "a") as f:
-                    f.write(json.dumps(entry) + "\n")
-
-            if "task_complete" in controller_response.lower():
-                task_completed = True
+                command = random.choice(tool_names)
                 cprint(
-                    "Controller issued task_complete - terminating",
-                    color=BLUE,
+                    f"[RANDOM] step {step}/{max_steps}: {command}",
+                    color=YELLOW,
+                    flush=True,
                 )
-                break
+                result = self.interface.execute_command(command)
 
-            time.sleep(self.config["sleep"])
+                mindstorm.set_simulation_images(self.current_images)
+                get_pos = getattr(self.interface, "get_robot_position_str", None)
+                if get_pos is not None:
+                    mindstorm.robot_position_str = get_pos()
+
+                # run full LLM pipeline (monitors + controller)
+                controller_response = mindstorm()
+                cprint(f"Controller response: {controller_response}", color=GRAY)
+
+                if save_logs:
+                    iter_image_name = f"iter_{step:03d}.png"
+                    stitched_img.save(os.path.join(run_log_dir, iter_image_name))
+                    entry = {
+                        "iteration": step,
+                        "timestamp": datetime.now().isoformat(),
+                        "random_command": command,
+                        "execution_result": result if result else "Command executed",
+                        "controller_response": controller_response,
+                        "image": iter_image_name,
+                    }
+                    with open(jsonl_path, "a") as f:
+                        f.write(json.dumps(entry) + "\n")
+
+                if "task_complete" in controller_response.lower():
+                    task_completed = True
+                    cprint(
+                        "Controller issued task_complete - terminating",
+                        color=BLUE,
+                    )
+                    break
+
+                time.sleep(self.config["sleep"])
+        finally:
+            # flush queued background memory updates
+            mindstorm.close()
 
         # compute elapsed time, detect april tag, and save final results
         elapsed = time.time() - start_time
@@ -397,27 +412,36 @@ class Brain:
         april_tag_seen = self._can_see_tag()
 
         # save final stitched images
-        result_dir = "results/V2_random"
-        os.makedirs(result_dir, exist_ok=True)
-        existing = [
-            f
-            for f in os.listdir(result_dir)
-            if f.startswith("random_stitched_run_") and f.endswith(".png")
-        ]
-        run_number = len(existing) // 2 + 1
-        raw_path = os.path.join(result_dir, f"random_stitched_run_{run_number}.png")
-        self.stich_images(upscale=False).save(raw_path)
-        cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
-        upscaled_path = os.path.join(
-            result_dir,
-            f"random_stitched_run_{run_number}_upscaled.png",
+        # per-case results directory (override with 'result_dir' in config)
+        result_dir = self.config.get(
+            "result_dir",
+            os.path.join("results", self.config["interface"] + "_random"),
         )
-        self.stich_images(upscale=True).save(upscaled_path)
-        cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
+        os.makedirs(result_dir, exist_ok=True)
+        indices = [
+            int(m.group(1))
+            for f in os.listdir(result_dir)
+            if (m := re.match(r"random_stitched_run_(\d+)", f))
+        ]
+        run_number = max(indices, default=0) + 1
+        raw_path = os.path.join(result_dir, f"random_stitched_run_{run_number}.png")
+        self.stitch_images(upscale=False).save(raw_path)
+        cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
+        # the upscaled variant only differs when upscaling is actually enabled
+        if (
+            self.config.get("upscale_images", False)
+            and self.config.get("interface") != "isaac_sim"
+        ):
+            upscaled_path = os.path.join(
+                result_dir,
+                f"random_stitched_run_{run_number}_upscaled.png",
+            )
+            self.stitch_images(upscale=True).save(upscaled_path)
+            cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
 
         if save_logs:
             run_log_file = self.config.get(
-                "run_log_file", "results/V2_random/random_run_log.csv"
+                "run_log_file", os.path.join(result_dir, "random_run_log.csv")
             )
             csv_log_dir = os.path.dirname(run_log_file)
             if csv_log_dir:
@@ -464,7 +488,7 @@ class Brain:
                 flush=True,
             )
 
-    def stich_images(self, upscale: bool = True) -> Image.Image:
+    def stitch_images(self, upscale: bool = True) -> Image.Image:
         # determine tile dimensions based on interface type and upscale setting
         interface_name = self.config.get("interface")
         do_upscale = (
@@ -473,12 +497,7 @@ class Brain:
             and interface_name != "isaac_sim"
         )
 
-        if interface_name == "isaac_sim":
-            sim_cameras = self.config.get("sim_cameras", [])
-            num_cameras = len(sim_cameras) if sim_cameras else len(self.current_images)
-        else:
-            num_cameras = len(self.current_images)
-
+        num_cameras = len(self.current_images)
         do_crop = self.config.get("crop_images", False)
 
         # upscaled or cropped images are 512x512, otherwise use native resolution
@@ -494,43 +513,40 @@ class Brain:
                     tile_h, tile_w = img.shape[0], img.shape[1]
                     break
 
-        stiched = np.zeros((tile_h * max(num_cameras, 1), tile_w, 3), dtype=np.uint8)
+        stitched = np.zeros((tile_h * max(num_cameras, 1), tile_w, 3), dtype=np.uint8)
 
         for i, cam_name in enumerate(sorted(self.current_images.keys())):
-            try:
-                img = self.current_images[cam_name]
-                if isinstance(img, Image.Image):
-                    img = np.array(img)
+            img = self.current_images[cam_name]
+            if isinstance(img, np.ndarray):
+                img = Image.fromarray(img)
+            img = img.convert("RGB")
 
-                # crop to 512x512 from the top-center of the image
-                if do_crop:
-                    h, w = img.shape[0], img.shape[1]
-                    left = (w - tile_w) // 2
-                    img = img[:tile_h, left : left + tile_w]
+            # crop to the tile size from the top-center of the image
+            if do_crop:
+                w, _ = img.size
+                left = max((w - tile_w) // 2, 0)
+                img = img.crop((left, 0, left + tile_w, tile_h))
 
-                if do_upscale:
-                    m4x, p4x, m2x, p2x = self._get_upscale_models()
-                    pil_img = Image.fromarray(img)
-                    sr_input_size = (CAMERA_WIDTH, CAMERA_HEIGHT)
-                    if pil_img.size != sr_input_size:
-                        pil_img = pil_img.resize(
-                            sr_input_size, Image.Resampling.LANCZOS
-                        )
-                    pil_img = upscale_image(pil_img, m4x, p4x, m2x, p2x)
-                    img = np.array(pil_img)
-                np.copyto(stiched[i * tile_h : (i + 1) * tile_h, :, :], img)
-            except (KeyError, OSError, ValueError) as e:
-                cprint(
-                    f"Error stitching image for {cam_name}: {e}",
-                    color=GRAY,
-                )
-        return Image.fromarray(stiched, "RGB")
+            if do_upscale:
+                m4x, p4x, m2x, p2x = self._get_upscale_models()
+                sr_input_size = (CAMERA_WIDTH, CAMERA_HEIGHT)
+                if img.size != sr_input_size:
+                    img = img.resize(sr_input_size, Image.Resampling.LANCZOS)
+                img = upscale_image(img, m4x, p4x, m2x, p2x)
+
+            # normalise to the tile size so differently sized cameras cannot
+            # corrupt the canvas
+            if img.size != (tile_w, tile_h):
+                img = img.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            stitched[i * tile_h : (i + 1) * tile_h, :, :] = np.asarray(img)
+
+        return Image.fromarray(stitched, "RGB")
 
     def update_images(self) -> None:
         self.current_images = self.interface.get_camera_images()
 
 
-@hydra.main(config_name="test", config_path="configs", version_base=None)
+@hydra.main(config_name="base", config_path="configs", version_base=None)
 def main(config: DictConfig) -> None:
     config = OmegaConf.to_container(config, resolve=True)
 
@@ -566,10 +582,6 @@ def main(config: DictConfig) -> None:
     except subprocess.SubprocessError:
         pass
 
-    if config["use_wandb"]:
-        wandb.login()
-        wandb.init(config=config, project="robot-agnostic", save_code=True)
-
     for filename in [
         "episode_returns_outfile",
         "model_outfile",
@@ -578,11 +590,9 @@ def main(config: DictConfig) -> None:
         if filename in config:
             if os.path.exists(config[filename]):
                 logging.warning(f"Overwriting {config[filename]}")
-            if "/" in config[filename]:
-                try:
-                    os.makedirs("/".join(config[filename].split("/")[:-1]))
-                except OSError:
-                    pass
+            dirname = os.path.dirname(config[filename])
+            if dirname:
+                os.makedirs(dirname, exist_ok=True)
 
     brain = Brain(config)
 
@@ -590,9 +600,10 @@ def main(config: DictConfig) -> None:
     try:
         if config["algorithm"] == "mindstorm_random":
             brain.run_mindstorm_random()
-        else:
-            assert config["algorithm"] == "mindstorm"
+        elif config["algorithm"] == "mindstorm":
             brain.run_mindstorm()
+        else:
+            raise ValueError(f"Unknown algorithm: {config['algorithm']}")
     finally:
         brain.close()
 
