@@ -1,5 +1,9 @@
-The following is the current environment memory of the robot:
-{current_memory}
-Now please update the **environment memory** with the latest interaction with the user:
+Current step: {current_step}
+
+Known landmarks so far:
+{registry_summary}
+
+Latest interaction (controller query, camera monitor reports, and the chosen command):
 {current_item}
-Output the updated environment memory **without any additional text**.
+
+Update the landmark registry based on this interaction. Output the JSON delta only.

@@ -22,6 +22,9 @@ class IsaacSimInterface:
         self.cameras = {}
 
         self.task_completed = False
+        # why task_completed was set: "completed" (reached the target) or
+        # "max_instructions" (instruction budget exhausted, goal NOT met)
+        self.completion_reason = None
         self._debug = config.get("debug", True)
         self.max_instructions = config.get("max_instructions", 25)
         self._step_count = 0
@@ -66,6 +69,11 @@ class IsaacSimInterface:
         settings.set("/log/level", "error")
         settings.set("/log/fileLogLevel", "error")
         settings.set("/log/outputStreamLevel", "error")
+        if sim_config["headless"]:
+            # headless mode has no window/swapchain; disable the presenter so
+            # the renderer does not log "backbuffers are not initialized!"
+            # every frame (camera render products are unaffected)
+            settings.set("/exts/omni.kit.renderer.core/present/enabled", False)
         print("Async rendering enabled", flush=True)
 
         # import omni modules after SimulationApp is created
@@ -327,14 +335,17 @@ class IsaacSimInterface:
                     flush=True,
                 )
                 self.task_completed = True
+                self.completion_reason = "completed"
 
         if not self.task_completed and self._step_count >= self.max_instructions:
             cprint(
-                f"[SIM] Reached max instructions ({self.max_instructions}) -- stopping",
+                f"[SIM] Reached max instructions ({self.max_instructions}) "
+                "without reaching the target -- stopping",
                 color=BLUE,
                 flush=True,
             )
             self.task_completed = True
+            self.completion_reason = "max_instructions"
 
         return result
 

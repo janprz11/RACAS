@@ -189,6 +189,7 @@ class Brain:
                     )
                 command = tokens[-1]
                 result = self.interface.execute_command(command)
+                mindstorm.record_action_result(result)
 
                 # forward pending interface events to mindstorm memory
                 get_events = getattr(self.interface, "get_pending_events", None)
@@ -210,13 +211,25 @@ class Brain:
                         f.write(json.dumps(entry) + "\n")
 
                 if self.interface.task_completed:
-                    logging.info("Task completion detected - terminating program")
+                    reason = getattr(self.interface, "completion_reason", None)
+                    logging.info(
+                        "Task completion detected"
+                        + (f" ({reason})" if reason else "")
+                        + " - terminating program"
+                    )
                     break
 
                 time.sleep(self.config.get("sleep", 0))
         finally:
             # flush queued background memory updates
             mindstorm.close()
+
+        # write the plain action history for quick inspection
+        if save_logs:
+            history_path = os.path.join(run_log_dir, "action_history.txt")
+            with open(history_path, "w") as f:
+                f.write(mindstorm._render_react_history())
+            cprint(f"Action history written to {history_path}", color=GRAY)
 
         # write distance log if interface supports it
         if save_logs:
@@ -236,9 +249,15 @@ class Brain:
                 logging.warning(f"AprilTag detection failed: {e}")
                 cprint(f"AprilTag detection failed: {e}", color=GRAY)
 
-        # log run outcome to csv
+        # log run outcome to csv; interfaces may distinguish why they
+        # completed (e.g. isaac_sim: "completed" vs "max_instructions")
         elapsed = time.time() - start_time
-        outcome = "completed" if self.interface.task_completed else "timeout"
+        if self.interface.task_completed:
+            outcome = (
+                getattr(self.interface, "completion_reason", None) or "completed"
+            )
+        else:
+            outcome = "timeout"
 
         # per-case results directory (override with 'result_dir' in config)
         result_dir = self.config.get(

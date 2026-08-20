@@ -2,5 +2,5 @@ defaults:
     - Blackjack42    # Inherit from blackjack42 config
     - _self_                   # Override defaults with values in this file
 
-# Disable LLM-based memory curation; raw input is appended directly
-curate_memory: false
+# Ablation: keep no environment memory at all
+use_memory: false

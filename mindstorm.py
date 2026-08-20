@@ -4,6 +4,8 @@ from backbone import *
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
 from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
+import json
+from landmark_memory import LandmarkMemory, parse_delta_json
 import os
 from parse_robot_description import parse_sdf, format_for_llm
 from PIL import Image, ImageFile
@@ -64,8 +66,11 @@ class Mindstorm:
             use_history=False,
         )
 
+        # ablation: with use_memory off, no memory is kept at all
+        self.use_memory = self.config.get("use_memory", True)
+
         # set up the memory curator pipeline if configured
-        if "memory_curator_prompt_file" in self.config:
+        if self.use_memory and "memory_curator_prompt_file" in self.config:
             with open(self.config["memory_curator_prompt_file"], "r") as infile:
                 self.memory_curator_prompt = infile.read()
             self.memory_pipeline = self.pipeline.clone()
@@ -79,9 +84,43 @@ class Mindstorm:
             pipeline=self.pipeline.clone()
         )
 
-        self.environment_memory = "Unknown environment."
-        self.react_history = "0. Reset position.\n"
-        self.react_step = 0
+        # optionally persist the landmark registry across runs
+        self.persistent_memory = self.config.get("persistent_memory", False)
+        self.memory_file = self.config.get(
+            "memory_file",
+            os.path.join("memory", f"{self.config.get('interface', 'default')}.json"),
+        )
+
+        self.landmark_memory = LandmarkMemory()
+        start_step = 0
+        if self.use_memory:
+            if self.persistent_memory and os.path.exists(self.memory_file):
+                with open(self.memory_file, "r") as infile:
+                    self.landmark_memory = LandmarkMemory.from_dict(
+                        json.load(infile)
+                    )
+                cprint(
+                    f"Loaded persistent memory from {self.memory_file}",
+                    color=MAGENTA,
+                )
+                # continue the step counter past the loaded registry so
+                # first/last-seen stamps stay monotonic across runs (the run
+                # boundary itself counts as one elapsed step)
+                last_steps = [
+                    landmark["last_seen_step"]
+                    for landmark in self.landmark_memory.landmarks.values()
+                ]
+                if last_steps:
+                    start_step = max(last_steps) + 1
+            self.environment_memory = self.landmark_memory.render(start_step)
+        else:
+            self.environment_memory = "Memory disabled."
+
+        # code-owned action history: [{step, command, result}]
+        self._action_history = [
+            {"step": start_step, "command": "Reset position.", "result": None}
+        ]
+        self.react_step = start_step
 
         # background memory updates: a single worker preserves event ordering
         # and is the sole writer of environment_memory
@@ -100,7 +139,7 @@ class Mindstorm:
             tools_definition=self.tools_definition,
             environment_memory=self.environment_memory,
             robot_position=self.robot_position_str,
-            react_history=self.react_history,
+            react_history=self._render_react_history(),
             user_query="",
         )
         self.pipeline.reset(
@@ -159,7 +198,7 @@ class Mindstorm:
             tools_definition=self.tools_definition,
             environment_memory=self.environment_memory,
             robot_position=self.robot_position_str,
-            react_history=self.react_history,
+            react_history=self._render_react_history(),
             user_query=query,
         )
         self.pipeline.reset(system_prompt=updated_system_prompt, use_history=True)
@@ -230,7 +269,9 @@ class Mindstorm:
         )
 
         self.react_step += 1
-        self.react_history = self.react_history + f"{self.react_step}. {response}\n"
+        self._action_history.append(
+            {"step": self.react_step, "command": response, "result": None}
+        )
 
         # queued in the background; joined at the start of the next call
         self._update_memory(current_item)
@@ -278,20 +319,37 @@ class Mindstorm:
 
         return simplified_description
 
-    def _run_memory_update(self, current_item: str) -> None:
-        # runs on the memory worker thread; sole writer of environment_memory.
-        # a failed curation keeps the previous memory instead of killing the run
-        try:
-            # skip LLM curation, append raw input directly
-            if not self.config.get("curate_memory", True):
-                self.environment_memory += current_item
-                return
+    def _render_react_history(self) -> str:
+        lines = []
+        for entry in self._action_history:
+            line = f"{entry['step']}. {entry['command']}"
+            if entry["result"]:
+                line += f" -> {entry['result']}"
+            lines.append(line)
+        return "\n".join(lines) + "\n"
 
+    def _run_memory_update(self, current_item: str, step: int) -> None:
+        # runs on the memory worker thread; sole writer of environment_memory.
+        # a failed or unparseable curation keeps the previous state instead of
+        # killing the run
+        try:
             input_prompt = self.memory_update_prompt.format(
-                current_memory=self.environment_memory, current_item=current_item
+                current_step=step,
+                registry_summary=self.landmark_memory.summary(),
+                current_item=current_item,
             )
-            updated_memory = self.memory_pipeline(input_prompt, max_new_tokens=8192)
-            self.environment_memory = updated_memory
+            response = self.memory_pipeline(input_prompt, max_new_tokens=8192)
+            delta = parse_delta_json(response)
+            if delta is None:
+                cprint(
+                    "Memory update returned unparseable JSON; keeping previous "
+                    f"state. Response started with: {response[:200]!r}",
+                    color=MAGENTA,
+                )
+                return
+            self.landmark_memory.apply_delta(delta, step)
+            self.environment_memory = self.landmark_memory.render(step)
+            self._save_memory()
             cprint("================================================", color=MAGENTA)
             cprint(
                 "Environment Memory Updated:",
@@ -304,13 +362,28 @@ class Mindstorm:
                 color=MAGENTA,
             )
 
+    def _save_memory(self) -> None:
+        # atomic write (temp file + rename) so a crash mid-write can never
+        # leave a truncated memory file
+        if not self.persistent_memory or not self.use_memory:
+            return
+        dirname = os.path.dirname(self.memory_file)
+        if dirname:
+            os.makedirs(dirname, exist_ok=True)
+        temp_file = self.memory_file + ".tmp"
+        with open(temp_file, "w") as outfile:
+            json.dump(self.landmark_memory.to_dict(), outfile, indent=2)
+        os.replace(temp_file, self.memory_file)
+
     def _update_memory(self, current_item: str) -> None:
         # queue the update on the background worker; the result is only
         # needed once the next step's system prompt is built
-        if not hasattr(self, "memory_curator_prompt"):
+        if not self.use_memory or not hasattr(self, "memory_curator_prompt"):
             return
         self._pending_memory_futures.append(
-            self._memory_executor.submit(self._run_memory_update, current_item)
+            self._memory_executor.submit(
+                self._run_memory_update, current_item, self.react_step
+            )
         )
 
     def _wait_for_memory_updates(self) -> None:
@@ -322,16 +395,25 @@ class Mindstorm:
         # flush queued memory updates so trailing events are still curated
         self._wait_for_memory_updates()
         self._memory_executor.shutdown(wait=True)
+        self._save_memory()
 
     def get_all_current_images(self) -> list[Image.Image | None]:
         return [monitor.get_current_image() for monitor in self.monitors.values()]
+
+    def record_action_result(self, result: str | None) -> None:
+        # fill in the execution result for the most recent action; called by
+        # run.py after the interface has executed the command
+        if result and self._action_history:
+            self._action_history[-1]["result"] = str(result)
 
     def set_simulation_images(self, images: dict[str, Image.Image]) -> None:
         self.simulation_images = images
 
     def update_memory_with_event(self, event_info: dict) -> None:
-        if not self.config.get("enable_memory_updates", True) or not hasattr(
-            self, "memory_curator_prompt"
+        if (
+            not self.use_memory
+            or not self.config.get("enable_memory_updates", True)
+            or not hasattr(self, "memory_curator_prompt")
         ):
             return
 

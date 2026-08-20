@@ -6,8 +6,10 @@ sleep: 1                                          # time to sleep for between ac
 num_episodes: 100                                 # number of episodes to run
 n_monitor_runs: 1                                 # number of monitor runs per step
 save_step_counts: False                           # toggles saving the steps per episode
-save_logs: False                                  # toggles saving run logs (JSONL, CSV, images)
+save_logs: True                                  # toggles saving run logs (JSONL, CSV, images)
 debug: True                                       # toggles per-step debug image saves and prints
+use_memory: True                                  # ablation: set False to keep no environment memory at all
+persistent_memory: False                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
 log_level: "INFO"                                 # how verbose the logging should be
 
 # === prompt file defaults ===

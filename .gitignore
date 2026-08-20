@@ -258,6 +258,8 @@ outputs
 wandb
 
 # runtime artifacts
+memory/
+distance_log.csv
 *.etli
 debug_*.png
 blackjack_episodes.csv

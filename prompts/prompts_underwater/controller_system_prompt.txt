@@ -57,3 +57,9 @@ The robot is operating in a pool. Its starting position is at the water level.
 
 # User Query
 {user_query}
+
+# Output Format
+When asked for your final decision, your response MUST contain both of the following, in order:
+1. Your full reasoning inside <think></think> tags: interpret the monitor feedback, relate it to the environment memory and the operation log, and justify the chosen action.
+2. Exactly one command name, and nothing else, inside <result></result> tags.
+A response that contains only a command with no <think> reasoning is invalid, as is any reasoning placed inside the <result> tags.
