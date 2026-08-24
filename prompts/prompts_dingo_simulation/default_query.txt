@@ -1,7 +1,6 @@
 # Task Description
 Navigate the robot towards a fire extinguisher.
-First, explore the environment until the front facing camera can see the fire extinguisher.
-Once visible in the front facing camera, move forward towards it.
+Explore the environment to locate it, then approach it.
 
 The fire extinguisher is mounted on a wall. It may be obscured from certain angles by other objects.
 
@@ -25,8 +24,5 @@ The fire extinguisher is mounted on a wall. It may be obscured from certain angl
 - Adjust orientation or position if described views are uninformative or repetitive
 
 # Approach Behaviour
-Once the fire extinguisher is visible in the front facing camera:
-1. Only move forward when the fire extinguisher is currently visible in the front facing camera
-2. If the fire extinguisher is no longer visible in the front facing camera, stop advancing and rotate to reacquire it before moving forward again
-3. Do not continue driving forward on the assumption the target is still ahead — always confirm visibility first
-4. Keep approaching the fire extinguisher until you are as close as possible — the system will automatically stop when you are close enough
+- If the fire extinguisher slips out of view while approaching, rotating to reacquire it is usually the fastest way to stay on course
+- Keep approaching the fire extinguisher until you are as close as possible — the system will automatically stop when you are close enough
