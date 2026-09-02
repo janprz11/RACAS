@@ -55,25 +55,12 @@ class LandmarkMemory:
     def __init__(self) -> None:
         self.landmarks: dict[str, dict[str, Any]] = dict()
         self.relations: list[dict[str, Any]] = list()
-        self.notes = ""
-
-    @staticmethod
-    def _egocentric(entry: dict, step: int) -> dict | None:
-        ego = entry.get("egocentric")
-        if not isinstance(ego, dict):
-            return None
-        return {
-            "bearing": str(ego.get("bearing", "unknown")),
-            "distance": str(ego.get("distance", "unknown")),
-            "at_step": step,
-        }
 
     def _add_landmark(
         self,
         landmark_id: str,
         description: str,
         camera: str | None,
-        ego: dict | None,
         step: int,
     ) -> None:
         self.landmarks[landmark_id] = {
@@ -82,19 +69,16 @@ class LandmarkMemory:
             "last_seen_step": step,
             "seen_by": camera,
             "sightings": 1,
-            "last_egocentric": ego,
         }
 
     def _record_sighting(
-        self, landmark_id: str, camera: str | None, ego: dict | None, step: int
+        self, landmark_id: str, camera: str | None, step: int
     ) -> None:
         landmark = self.landmarks[landmark_id]
         landmark["last_seen_step"] = step
         landmark["sightings"] += 1
         if camera:
             landmark["seen_by"] = camera
-        if ego is not None:
-            landmark["last_egocentric"] = ego
 
     def _relations_for(self, landmark_id: str) -> list[str]:
         lines = []
@@ -113,11 +97,6 @@ class LandmarkMemory:
         if landmark.get("seen_by"):
             header += f", {landmark['seen_by']}"
         detail = []
-        ego = landmark.get("last_egocentric")
-        if ego:
-            detail.append(
-                f"was {ego['bearing']}, {ego['distance']} at step {ego['at_step']}"
-            )
         rels = self._relations_for(landmark_id)
         if rels:
             detail.append("; ".join(rels))
@@ -140,13 +119,12 @@ class LandmarkMemory:
                 landmark_id = _slugify(entry.get("id", ""))
                 if not landmark_id:
                     continue
-                ego = self._egocentric(entry, step)
                 camera = str(entry.get("camera", "")) or None
                 if landmark_id in self.landmarks:
-                    self._record_sighting(landmark_id, camera, ego, step)
+                    self._record_sighting(landmark_id, camera, step)
                 else:
                     description = str(entry.get("description", "")) or landmark_id
-                    self._add_landmark(landmark_id, description, camera, ego, step)
+                    self._add_landmark(landmark_id, description, camera, step)
 
         existing = {(r["a"], r["rel"], r["b"]) for r in self.relations}
         entries = delta.get("new_relations")
@@ -172,14 +150,10 @@ class LandmarkMemory:
                     {"a": a, "rel": rel, "b": b, "basis_step": step}
                 )
 
-        notes = delta.get("notes")
-        if isinstance(notes, str) and notes.strip():
-            self.notes = notes.strip()
-
     def render(self, current_step: int) -> str:
         # the controller-facing memory block: joins pre-resolved, ages
         # pre-computed, so the controller never does bookkeeping
-        if not self.landmarks and not self.notes:
+        if not self.landmarks:
             return "No landmarks recorded yet."
 
         in_view, recent, stale = [], [], []
@@ -219,10 +193,6 @@ class LandmarkMemory:
                 f"- ... and {len(stale) - MAX_STALE_LINES} more stale"
                 " landmarks omitted."
             )
-        if self.notes:
-            if lines:
-                lines.append("")
-            lines.append(f"Notes: {self.notes}")
         return "\n".join(lines)
 
     def summary(self) -> str:
@@ -239,7 +209,6 @@ class LandmarkMemory:
         return {
             "landmarks": self.landmarks,
             "relations": self.relations,
-            "notes": self.notes,
         }
 
     @classmethod
@@ -250,6 +219,4 @@ class LandmarkMemory:
                 rv.landmarks = data["landmarks"]
             if isinstance(data.get("relations"), list):
                 rv.relations = data["relations"]
-            if isinstance(data.get("notes"), str):
-                rv.notes = data["notes"]
         return rv

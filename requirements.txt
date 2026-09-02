@@ -18,3 +18,4 @@ safetensors
 torch==2.5.0
 torchvision
 transformers
+websockets

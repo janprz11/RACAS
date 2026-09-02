@@ -92,23 +92,39 @@ class Mindstorm:
         )
 
         self.landmark_memory = LandmarkMemory()
+        loaded_history: list[dict] = []
         start_step = 0
         if self.use_memory:
             if self.persistent_memory and os.path.exists(self.memory_file):
                 with open(self.memory_file, "r") as infile:
-                    self.landmark_memory = LandmarkMemory.from_dict(
-                        json.load(infile)
+                    stored = json.load(infile)
+                self.landmark_memory = LandmarkMemory.from_dict(stored)
+                if (
+                    isinstance(stored, dict)
+                    and isinstance(stored.get("action_history"), list)
+                    and not self.config.get("clear_action_history", False)
+                ):
+                    loaded_history = stored["action_history"]
+                elif self.config.get("clear_action_history", False):
+                    cprint(
+                        "Discarding persisted action history "
+                        "(clear_action_history=true)",
+                        color=MAGENTA,
                     )
                 cprint(
                     f"Loaded persistent memory from {self.memory_file}",
                     color=MAGENTA,
                 )
-                # continue the step counter past the loaded registry so
-                # first/last-seen stamps stay monotonic across runs (the run
-                # boundary itself counts as one elapsed step)
+                # continue the step counter past the loaded registry and
+                # action history so step stamps stay monotonic across runs
+                # (the run boundary itself counts as one elapsed step)
                 last_steps = [
                     landmark["last_seen_step"]
                     for landmark in self.landmark_memory.landmarks.values()
+                ] + [
+                    entry["step"]
+                    for entry in loaded_history
+                    if isinstance(entry.get("step"), int)
                 ]
                 if last_steps:
                     start_step = max(last_steps) + 1
@@ -116,9 +132,16 @@ class Mindstorm:
         else:
             self.environment_memory = "Memory disabled."
 
-        # code-owned action history: [{step, command, result}]
-        self._action_history = [
-            {"step": start_step, "command": "Reset position.", "result": None}
+        # code-owned action history: [{step, command, result, new_run?}];
+        # prior runs' entries are carried over from the memory file, and each
+        # run boundary is marked so the controller can tell runs apart
+        self._action_history = loaded_history + [
+            {
+                "step": start_step,
+                "command": "Reset position.",
+                "result": None,
+                "new_run": True,
+            }
         ]
         self.react_step = start_step
 
@@ -322,6 +345,8 @@ class Mindstorm:
     def _render_react_history(self) -> str:
         lines = []
         for entry in self._action_history:
+            if entry.get("new_run"):
+                lines.append("--- new run started ---")
             line = f"{entry['step']}. {entry['command']}"
             if entry["result"]:
                 line += f" -> {entry['result']}"
@@ -371,8 +396,12 @@ class Mindstorm:
         if dirname:
             os.makedirs(dirname, exist_ok=True)
         temp_file = self.memory_file + ".tmp"
+        # shallow-copy the history: this runs on the memory worker thread
+        # while the main thread may still be appending entries
+        payload = self.landmark_memory.to_dict()
+        payload["action_history"] = list(self._action_history)
         with open(temp_file, "w") as outfile:
-            json.dump(self.landmark_memory.to_dict(), outfile, indent=2)
+            json.dump(payload, outfile, indent=2)
         os.replace(temp_file, self.memory_file)
 
     def _update_memory(self, current_item: str) -> None:

@@ -23,6 +23,7 @@ from PIL import Image
 import pyapriltags
 import random
 import re
+import signal
 import subprocess
 import time
 from typing import Any
@@ -149,7 +150,10 @@ class Brain:
 
         debug = self.config.get("debug", True)
 
-        # main control loop; runs until task completes or runtime expires
+        # main control loop; runs until task completes, runtime expires, or
+        # the operator stops the run with Ctrl+C (the intended way to end
+        # runs whose completion is judged by a human)
+        interrupted = False
         try:
             while (
                 not self.interface.task_completed
@@ -210,6 +214,18 @@ class Brain:
                     with open(jsonl_path, "a") as f:
                         f.write(json.dumps(entry) + "\n")
 
+                    # rewrite the action history and step count every step so
+                    # they survive even a hard kill (SIGKILL) of the process
+                    with open(
+                        os.path.join(run_log_dir, "action_history.txt"), "w"
+                    ) as f:
+                        f.write(mindstorm._render_react_history())
+                    if self.config["save_step_counts"]:
+                        np.save(
+                            os.path.join(run_log_dir, "step_counts.npy"),
+                            [global_step],
+                        )
+
                 if self.interface.task_completed:
                     reason = getattr(self.interface, "completion_reason", None)
                     logging.info(
@@ -220,9 +236,17 @@ class Brain:
                     break
 
                 time.sleep(self.config.get("sleep", 0))
-        finally:
-            # flush queued background memory updates
+        except KeyboardInterrupt:
+            interrupted = True
+            cprint(
+                "Run interrupted by user - finalising logs and results...",
+                color=GRAY,
+                flush=True,
+            )
+        except BaseException:
+            # unexpected crash: still flush memory, then propagate
             mindstorm.close()
+            raise
 
         # write the plain action history for quick inspection
         if save_logs:
@@ -256,6 +280,8 @@ class Brain:
             outcome = (
                 getattr(self.interface, "completion_reason", None) or "completed"
             )
+        elif interrupted:
+            outcome = "interrupted"
         else:
             outcome = "timeout"
 
@@ -341,7 +367,23 @@ class Brain:
 
         step_counts.append(global_step)
         if self.config["save_step_counts"]:
-            np.save(self.config["step_counts_outfile"], step_counts)
+            outfile = self.config.get("step_counts_outfile") or os.path.join(
+                run_log_dir or ".", "step_counts.npy"
+            )
+            np.save(outfile, step_counts)
+            cprint(f"Step counts saved to {outfile}", color=GRAY)
+
+        # flush queued background memory updates last: this can take a while
+        # (it waits on pending curator LLM calls), so all log/result files
+        # above are already safely on disk if the user interrupts again
+        try:
+            mindstorm.close()
+        except KeyboardInterrupt:
+            cprint(
+                "Memory flush interrupted; skipping remaining memory updates",
+                color=GRAY,
+                flush=True,
+            )
 
     def run_mindstorm_random(self) -> None:
         # initialize mindstorm and load available tool names
@@ -420,13 +462,28 @@ class Brain:
                     break
 
                 time.sleep(self.config["sleep"])
-        finally:
-            # flush queued background memory updates
+            interrupted = False
+        except KeyboardInterrupt:
+            task_completed = False
+            interrupted = True
+            cprint(
+                "Run interrupted by user - finalising logs and results...",
+                color=GRAY,
+                flush=True,
+            )
+        except BaseException:
+            # unexpected crash: still flush memory, then propagate
             mindstorm.close()
+            raise
 
         # compute elapsed time, detect april tag, and save final results
         elapsed = time.time() - start_time
-        outcome = "completed" if task_completed else "max_steps"
+        if task_completed:
+            outcome = "completed"
+        elif interrupted:
+            outcome = "interrupted"
+        else:
+            outcome = "max_steps"
 
         april_tag_seen = self._can_see_tag()
 
@@ -503,6 +560,18 @@ class Brain:
                 f.write(json.dumps(summary) + "\n")
             cprint(
                 f"JSONL run log finalised: {jsonl_path}",
+                color=GRAY,
+                flush=True,
+            )
+
+        # flush queued background memory updates last: this can take a while
+        # (it waits on pending curator LLM calls), so all log/result files
+        # above are already safely on disk if the user interrupts again
+        try:
+            mindstorm.close()
+        except KeyboardInterrupt:
+            cprint(
+                "Memory flush interrupted; skipping remaining memory updates",
                 color=GRAY,
                 flush=True,
             )
@@ -612,6 +681,13 @@ def main(config: DictConfig) -> None:
             dirname = os.path.dirname(config[filename])
             if dirname:
                 os.makedirs(dirname, exist_ok=True)
+
+    # treat SIGTERM (VS Code debugger stop, `kill`) like Ctrl+C so runs
+    # stopped that way still finalise their logs and results
+    def _sigterm_handler(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _sigterm_handler)
 
     brain = Brain(config)
 

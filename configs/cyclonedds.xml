@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- CycloneDDS config for talking to the Dingo DO100 over wifi.
+
+     The lab access point blocks multicast, so DDS discovery must be
+     pointed at the robot's IP explicitly (Peers below).  The robot gets
+     its address via DHCP: if it stops being discovered, find its new IP
+     (ping sweep 192.168.0.0/24) and update the Peer entries, or give it
+     a static DHCP reservation on the router.
+
+     NetworkInterface pins DDS to the wifi adapter so traffic never
+     tries to leave via the wired/university interfaces.  Update the
+     name if the wifi adapter changes (`ip -brief addr`). -->
+<CycloneDDS xmlns="https://cdds.io/config">
+    <Domain Id="any">
+        <General>
+            <Interfaces>
+                <NetworkInterface name="wlx7cdd90b110ad"/>
+            </Interfaces>
+        </General>
+        <Discovery>
+            <!-- ping unicast peers every 5s instead of the 30s default so
+                 the robot's ~15 participants are discovered quickly after
+                 startup (first camera frame otherwise takes up to 30s) -->
+            <SPDPInterval>5s</SPDPInterval>
+            <Peers>
+                <Peer address="192.168.0.112"/>
+            </Peers>
+            <ParticipantIndex>auto</ParticipantIndex>
+            <MaxAutoParticipantIndex>60</MaxAutoParticipantIndex>
+        </Discovery>
+    </Domain>
+</CycloneDDS>

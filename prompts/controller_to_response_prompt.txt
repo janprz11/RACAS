@@ -5,5 +5,5 @@
 {monitor_responses}
 
 # Output Guidelines
-1. First, conduct thorough analytical reasoning within `<think></think>` tags to evaluate all available information.
+1. First, conduct thorough analytical reasoning within `<think></think>` tags to evaluate all available information. Be detailed and explicit rather than brief: interpret the monitor feedback, bring in the relevant landmarks and their relations from the environment memory (especially when the goal is not currently visible), check consistency with the recent operation log, weigh at least one alternative action, and explain why the chosen action best advances the overall objective. A one-line justification is not acceptable.
 2. Then, determine precisely **one** optimal command for the current operational context and return its name  within `<result></result>` tags. Make sure that the command chosen is consistens with your reasoning.
