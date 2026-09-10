@@ -6,16 +6,39 @@ from typing import Any
 
 # asymmetric relations rendered under both endpoints via their inverse
 _INVERSE_RELATIONS = {
-    "left_of": "right_of",
-    "right_of": "left_of",
     "above": "below",
     "below": "above",
-    "in_front_of": "behind",
-    "behind": "in_front_of",
     "inside": "contains",
     "contains": "inside",
     "on": "under",
     "under": "on",
+}
+
+# only viewpoint-independent relations are recorded: left_of/right_of/
+# in_front_of/behind flip as the robot moves around a landmark pair, so
+# they are rejected here and left to the live monitor reports instead
+ALLOWED_RELATIONS = {
+    "above",
+    "below",
+    "on",
+    "under",
+    "inside",
+    "contains",
+    "next_to",
+    "part_of",
+}
+
+# axis groups: a new relation for a pair replaces any older relation of
+# the same group for that pair (prevents on/under-style contradictions)
+_RELATION_GROUPS = {
+    "above": "vertical",
+    "below": "vertical",
+    "on": "support",
+    "under": "support",
+    "inside": "containment",
+    "contains": "containment",
+    "next_to": "adjacency",
+    "part_of": "composition",
 }
 
 # steps within which a landmark still counts as recently seen
@@ -126,7 +149,6 @@ class LandmarkMemory:
                     description = str(entry.get("description", "")) or landmark_id
                     self._add_landmark(landmark_id, description, camera, step)
 
-        existing = {(r["a"], r["rel"], r["b"]) for r in self.relations}
         entries = delta.get("new_relations")
         if isinstance(entries, list):
             for entry in entries:
@@ -136,16 +158,24 @@ class LandmarkMemory:
                 b = _slugify(entry.get("b", ""))
                 rel = _slugify(entry.get("rel", ""))
                 if (
-                    not rel
+                    rel not in ALLOWED_RELATIONS
                     or a == b
                     or a not in self.landmarks
                     or b not in self.landmarks
                 ):
                     continue
-                inverse = _INVERSE_RELATIONS.get(rel, "")
-                if (a, rel, b) in existing or (b, inverse, a) in existing:
-                    continue
-                existing.add((a, rel, b))
+                # replace any relation of the same axis group for this pair
+                # (in either direction) so a newer observation wins instead
+                # of contradicting the old one
+                group = _RELATION_GROUPS[rel]
+                self.relations = [
+                    r
+                    for r in self.relations
+                    if not (
+                        {r["a"], r["b"]} == {a, b}
+                        and _RELATION_GROUPS.get(r["rel"]) == group
+                    )
+                ]
                 self.relations.append(
                     {"a": a, "rel": rel, "b": b, "basis_step": step}
                 )
@@ -196,14 +226,20 @@ class LandmarkMemory:
         return "\n".join(lines)
 
     def summary(self) -> str:
-        # compact registry listing for the curator's update prompt
+        # compact registry listing for the curator's update prompt; includes
+        # each landmark's neighbour relations so the curator can tell a
+        # known landmark from a new similar-looking object by its context
         if not self.landmarks:
             return "No known landmarks yet."
-        return "\n".join(
-            f"- {landmark_id}: {landmark['description']}"
-            f" (last seen step {landmark['last_seen_step']})"
-            for landmark_id, landmark in self.landmarks.items()
-        )
+        lines = []
+        for landmark_id, landmark in self.landmarks.items():
+            rels = self._relations_for(landmark_id)[:4]
+            rel_str = f"; {', '.join(rels)}" if rels else ""
+            lines.append(
+                f"- {landmark_id}: {landmark['description']}"
+                f" (last seen step {landmark['last_seen_step']}{rel_str})"
+            )
+        return "\n".join(lines)
 
     def to_dict(self) -> dict:
         return {
@@ -218,5 +254,12 @@ class LandmarkMemory:
             if isinstance(data.get("landmarks"), dict):
                 rv.landmarks = data["landmarks"]
             if isinstance(data.get("relations"), list):
-                rv.relations = data["relations"]
+                # drop any viewpoint-dependent relations recorded by
+                # older versions (left_of/right_of/in_front_of/behind)
+                rv.relations = [
+                    r
+                    for r in data["relations"]
+                    if isinstance(r, dict)
+                    and r.get("rel") in ALLOWED_RELATIONS
+                ]
         return rv

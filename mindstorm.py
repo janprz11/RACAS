@@ -155,6 +155,9 @@ class Mindstorm:
 
         # stores structured data from the most recent __call__
         self.last_interaction = {}
+        # the previous step's <think> reasoning, fed back into the next
+        # system prompt so the controller can continue its own plans
+        self.last_thinking = "(none yet - this is the first step)"
 
         # format and set the initial controller system prompt
         system_prompt = self.controller_system_prompt.format(
@@ -162,7 +165,8 @@ class Mindstorm:
             tools_definition=self.tools_definition,
             environment_memory=self.environment_memory,
             robot_position=self.robot_position_str,
-            react_history=self._render_react_history(),
+            react_history=self._history_for_prompt(),
+            previous_reasoning=self.last_thinking,
             user_query="",
         )
         self.pipeline.reset(
@@ -221,7 +225,8 @@ class Mindstorm:
             tools_definition=self.tools_definition,
             environment_memory=self.environment_memory,
             robot_position=self.robot_position_str,
-            react_history=self._render_react_history(),
+            react_history=self._history_for_prompt(),
+            previous_reasoning=self.last_thinking,
             user_query=query,
         )
         self.pipeline.reset(system_prompt=updated_system_prompt, use_history=True)
@@ -271,6 +276,8 @@ class Mindstorm:
 
         full_response = self.pipeline(response_prompt, max_new_tokens=8192)
         thinking_content = self._extract_thinking_content(full_response)
+        if thinking_content:
+            self.last_thinking = thinking_content
 
         # extract the command from <result> tags in the response
         result_match = re.search(r"<result>(.*?)</result>", full_response, re.DOTALL)
@@ -341,6 +348,14 @@ class Mindstorm:
         simplified_description = temp_pipeline(formatted_prompt, max_new_tokens=2048)
 
         return simplified_description
+
+    def _history_for_prompt(self) -> str:
+        # the controller only receives the operation log when memory is
+        # enabled; the history is still tracked internally either way so
+        # the run logs (action_history.txt, run.jsonl) stay complete
+        if not self.use_memory:
+            return "History disabled."
+        return self._render_react_history()
 
     def _render_react_history(self) -> str:
         lines = []

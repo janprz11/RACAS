@@ -267,4 +267,4 @@ blackjack_render.png
 tools_used.txt
 history.history
 results/
-temp/
+temp/ffmpeg_stderr.log

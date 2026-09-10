@@ -8,8 +8,8 @@ n_monitor_runs: 1                                 # number of monitor runs per s
 save_step_counts: True                           # toggles saving the steps per episode (logs/<timestamp>/step_counts.npy; override with step_counts_outfile)
 save_logs: True                                  # toggles saving run logs (JSONL, CSV, images)
 debug: True                                       # toggles per-step debug image saves and prints
-use_memory: True                                  # ablation: set False to keep no environment memory at all
-persistent_memory: True                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
+use_memory: False                                  # ablation: set False to keep no environment memory at all
+persistent_memory: False                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
 clear_action_history: False                       # discard the persisted action history at startup (landmarks are kept); one-shot: run once with clear_action_history=true
 log_level: "INFO"                                 # how verbose the logging should be
 

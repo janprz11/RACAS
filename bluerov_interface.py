@@ -43,6 +43,7 @@ class BlueROVInterface:
         self.camera_port = config.get("rov_camera_port", 5600)
         self.command_duration = config.get("rov_command_duration", 2.0)
         self.command_rate = config.get("rov_command_rate", 10)
+        self.settle_time = config.get("rov_settle_time", 1.5)
         self.color_correct = config.get("rov_color_correct", False)
         self.color_correct_blend = config.get("rov_color_correct_blend", 0.5)
 
@@ -87,8 +88,24 @@ class BlueROVInterface:
             "ffmpeg",
             "-protocol_whitelist",
             "file,udp,rtp,crypto,data",
+            # limit input analysis so the first frame arrives in ~1s instead
+            # of ffmpeg's default multi-second probe of the RTP stream
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "1000000",
+            "-analyzeduration",
+            "1000000",
             "-i",
             sdp_path,
+            # emit exactly one output frame per decoded frame; without this
+            # ffmpeg treats rawvideo output as constant-frame-rate and, when
+            # the short probe fails to estimate the stream's rate, duplicates
+            # frames at the 90 kHz RTP clock until it starves the input
+            "-vsync",
+            "passthrough",
             "-vf",
             f"scale={width}:{height}",
             "-f",
@@ -99,26 +116,61 @@ class BlueROVInterface:
             "-sn",
             "-",
         ]
-        print(f"Starting ffmpeg capture: {' '.join(cmd)}", flush=True)
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=frame_bytes * 2,
+        import select
+
+        stderr_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "ffmpeg_stderr.log"
         )
-        self._ffmpeg_proc = proc
+        print(f"Starting ffmpeg capture: {' '.join(cmd)}", flush=True)
 
+        # outer loop respawns ffmpeg whenever it exits or the stream stalls,
+        # so a dropped stream freezes the feed for at most stall_timeout
+        stall_timeout = 10.0
         while self._running:
-            raw = proc.stdout.read(frame_bytes)
-            if len(raw) != frame_bytes:
-                break
-            frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            with self._frame_lock:
-                self._latest_frame = rgb
+            with open(stderr_path, "ab") as stderr_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    bufsize=0,
+                )
+                self._ffmpeg_proc = proc
+                fd = proc.stdout.fileno()
+                buf = bytearray()
+                reason = "ffmpeg exited"
+                while self._running:
+                    ready, _, _ = select.select([fd], [], [], stall_timeout)
+                    if not ready:
+                        reason = f"no video data for {stall_timeout:.0f}s"
+                        break
+                    chunk = os.read(fd, frame_bytes - len(buf))
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if len(buf) == frame_bytes:
+                        frame = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(
+                            (height, width, 3)
+                        )
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        with self._frame_lock:
+                            self._latest_frame = rgb
+                        buf.clear()
 
-        proc.terminate()
-        proc.wait()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+            if self._running:
+                cprint(
+                    f"[ROV] Camera stream interrupted ({reason}); "
+                    f"restarting ffmpeg (stderr in {stderr_path})",
+                    color=BLUE,
+                    flush=True,
+                )
+                time.sleep(1.0)
 
     @staticmethod
     def _color_correct(img: Image.Image, blend: float = 0.5) -> Image.Image:
@@ -215,6 +267,10 @@ class BlueROVInterface:
                     0,
                     0,
                 )
+            # let the ROV coast to a stop so the next camera frame shows
+            # where it actually ended up, not a mid-glide view
+            if self.settle_time > 0:
+                time.sleep(self.settle_time)
         finally:
             with self._command_lock:
                 self._active_command = False
@@ -225,6 +281,20 @@ class BlueROVInterface:
         cprint("Flight mode set to Depth Hold", color=BLUE, flush=True)
 
     def _start_camera(self) -> None:
+        # kill any ffmpeg left over from a previous run (e.g. one stopped in
+        # the debugger, where close() never ran); a stale instance keeps the
+        # UDP video port bound so our ffmpeg would receive nothing
+        import os
+        import subprocess
+
+        sdp_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "bluerov_stream.sdp"
+        )
+        result = subprocess.run(["pkill", "-f", sdp_path], capture_output=True)
+        if result.returncode == 0:
+            print("Killed stale ffmpeg from a previous run", flush=True)
+            time.sleep(0.5)  # let the socket close before our ffmpeg binds
+
         self._camera_thread = threading.Thread(target=self._camera_loop, daemon=True)
         self._camera_thread.start()
         print(
@@ -340,12 +410,19 @@ class BlueROVInterface:
             return f"Unknown command: {command}"
 
     def get_camera_images(self) -> dict[str, Image.Image]:
-        # grab the latest frame, rotate, and optionally apply color correction
-        with self._frame_lock:
-            frame = self._latest_frame
+        # grab the latest frame and optionally apply color correction; if no
+        # frame has been decoded yet (ffmpeg still starting up), wait for one
+        # rather than handing the controller a placeholder
+        deadline = time.time() + 5.0
+        while True:
+            with self._frame_lock:
+                frame = self._latest_frame
+            if frame is not None or time.time() >= deadline:
+                break
+            time.sleep(0.1)
 
         if frame is not None:
-            img = Image.fromarray(frame, "RGB").rotate(90, expand=True)
+            img = Image.fromarray(frame, "RGB")
         else:
             img = Image.new("RGB", (512, 512), (128, 128, 128))
             cprint(
