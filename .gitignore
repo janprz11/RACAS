@@ -266,5 +266,4 @@ blackjack_episodes.csv
 blackjack_render.png
 tools_used.txt
 history.history
-results/
 temp/ffmpeg_stderr.log
