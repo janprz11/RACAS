@@ -18,6 +18,7 @@ import logging
 from mindstorm import Mindstorm
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
+import openai
 import os
 from PIL import Image
 import pyapriltags
@@ -52,6 +53,31 @@ for name in (
     logging.getLogger(name).setLevel(logging.CRITICAL)
     logging.getLogger(name).disabled = True
 warnings.filterwarnings("ignore")
+
+
+# API failures that are worth waiting out: the SDK already retries these a
+# few times with short backoff, but an outage can outlast that, so the run
+# loop adds a slower outer retry rather than losing the whole run
+_TRANSIENT_API_ERRORS = (
+    openai.APIConnectionError,  # includes APITimeoutError
+    openai.InternalServerError,
+    openai.RateLimitError,
+)
+
+
+def call_with_api_retry(fn, attempts: int, delay: float):
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except _TRANSIENT_API_ERRORS as e:
+            if attempt >= attempts:
+                raise
+            cprint(
+                f"Model API call failed ({type(e).__name__}: {str(e)[:200]}); "
+                f"retrying step in {delay:.0f}s (attempt {attempt}/{attempts})",
+                color=YELLOW,
+            )
+            time.sleep(delay)
 
 
 class Brain:
@@ -143,7 +169,9 @@ class Brain:
         jsonl_path = None
         if save_logs:
             run_timestamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
-            run_log_dir = os.path.join("logs", run_timestamp)
+            run_log_dir = os.path.join(
+                "logs", run_timestamp + self.config.get("log_suffix", "")
+            )
             os.makedirs(run_log_dir, exist_ok=True)
             jsonl_path = os.path.join(run_log_dir, "run.jsonl")
             cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
@@ -185,7 +213,13 @@ class Brain:
                 if get_pos is not None:
                     mindstorm.robot_position_str = get_pos()
 
-                response = mindstorm()
+                # retrying a whole step is safe: nothing is recorded until
+                # the controller has produced its final command
+                response = call_with_api_retry(
+                    mindstorm,
+                    attempts=self.config.get("api_retry_attempts", 5),
+                    delay=self.config.get("api_retry_delay", 60),
+                )
                 tokens = response.split()
                 if not tokens:
                     raise ValueError(
@@ -259,7 +293,9 @@ class Brain:
         if save_logs:
             write_dist = getattr(self.interface, "write_distance_log", None)
             if write_dist is not None:
-                log_file = self.config.get("distance_log_file", "distance_log.csv")
+                log_file = self.config.get("distance_log_file", None)
+                if log_file is None:
+                    log_file = f"distance_log{self.config.get('log_suffix', '')}.csv"
                 write_dist(log_file, self.config.get("max_instructions", 25))
 
         # check for april tag in camera frames when task completes
@@ -403,7 +439,9 @@ class Brain:
         jsonl_path = None
         if save_logs:
             run_timestamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
-            run_log_dir = os.path.join("logs", run_timestamp)
+            run_log_dir = os.path.join(
+                "logs", run_timestamp + self.config.get("log_suffix", "")
+            )
             os.makedirs(run_log_dir, exist_ok=True)
             jsonl_path = os.path.join(run_log_dir, "run.jsonl")
             cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)

@@ -5,7 +5,7 @@ defaults:
 interface: isaac_sim
 
 # Isaac Sim settings
-sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo.usd"
+sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo_obstacle.usd"
 sim_headless: true
 sim_enable_livestream: false
 sim_width: 1280
