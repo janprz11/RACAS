@@ -38,7 +38,7 @@ LIMB_CSV_COMMIT = "01b3e60"
 # with a "steps" column, anything else is a glob for run log directories.
 GROUPS = [
     (
-        "Modified\nRobotic Limb",
+        "Alhakami\net al. Limb",
         [
             ("random", "results/V2_random/random_run_log.csv"),
             ("memory", "results/V2_localisation/mindstorm_run_log.csv"),
@@ -154,7 +154,9 @@ def main() -> None:
                     "variant": LABELS[key],
                     "n": len(data),
                     "mean": round(float(np.mean(data)), 2) if data else "",
-                    "std": round(float(np.std(data, ddof=1)), 2) if len(data) > 1 else "",
+                    "std": (
+                        round(float(np.std(data, ddof=1)), 2) if len(data) > 1 else ""
+                    ),
                     "median": float(np.median(data)) if data else "",
                     "min": min(data) if data else "",
                     "max": max(data) if data else "",
