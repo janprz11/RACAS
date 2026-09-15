@@ -1,9 +1,10 @@
-experiment,variant,n,mean,std,median,min,max
-Alhakami et al. Limb,Random input,28,22.07,5.18,25.0,9,25
-Alhakami et al. Limb,Agent (with memory),30,7.8,4.19,6.0,4,21
-Clearpath Dingo Real Life,Agent (no memory),10,35.4,17.26,37.0,10,61
-Clearpath Dingo Real Life,Agent (with memory),10,23.5,12.4,21.5,9,41
-BlueROV2 Pool,Agent (no memory),10,32.3,27.56,20.5,11,94
-BlueROV2 Pool,Agent (with memory),10,22.3,15.3,15.5,7,47
-Clearpath Dingo Simulation,Agent (no memory),10,48.7,4.11,50.0,37,50
-Clearpath Dingo Simulation,Agent (with memory),10,41.0,10.26,43.0,20,50
+experiment,variant,n,mean,sem,median,min,max
+Alhakami et al. Limb,Random input,30,21.67,1.0,25.0,9,25
+Alhakami et al. Limb,Agent (with memory),30,7.8,0.76,6.0,4,21
+Clearpath Dingo Real Life,Agent (no memory),10,35.4,5.46,37.0,10,61
+Clearpath Dingo Real Life,Agent (with memory),10,23.5,3.92,21.5,9,41
+BlueROV2 Pool,Agent (no memory),10,32.3,8.72,20.5,11,94
+BlueROV2 Pool,Agent (with memory),10,22.3,4.84,15.5,7,47
+Clearpath Dingo Simulation,Agent (no memory),10,81.3,6.91,89.5,36,100
+Clearpath Dingo Simulation,Agent (with memory),10,48.3,9.15,37.0,26,100
+Clearpath Dingo Simulation,"Agent (with memory, forward camera only)",10,64.8,10.4,58.0,14,100

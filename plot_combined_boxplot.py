@@ -1,41 +1,40 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-"""Box plot of steps per episode across all experiments.
-
-The Alhakami et al. modified robotic limb group compares the agent against
-random input (February 2026 runs). Their CSV run logs were removed from the
-working tree, so they are read from git history at ``LIMB_CSV_COMMIT`` unless
-a copy exists at the given path.
-The other groups compare the agent with vs. without landmark memory and read
-the per-run step count from ``logs/<timestamp><suffix>/step_counts.npy``.
-Output goes to ``results/combined_steps_boxplot.{png,pdf}``, with the
-per-variant summary statistics in ``results/combined_steps_stats.csv``.
-
-Runs that hit the instruction budget without reaching the target still count
-with their full step count (e.g. 50 for the simulation), so a box near the
-budget means the robot mostly failed to finish.
-"""
+# -*- coding: ascii -*-
 
 import csv
 import glob
 import io
-import os
-import subprocess
-
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
+import os
+import subprocess
+from typing import Any
+
+# box plot of steps per episode across all experiments; the Alhakami et al.
+# modified robotic limb group compares the agent against random input
+# (February 2026 runs) and its CSV run logs were removed from the working
+# tree, so they are read from git history at LIMB_CSV_COMMIT unless a copy
+# exists at the given path; the other groups compare the agent with vs.
+# without landmark memory and read the per-run step count from either a run
+# log CSV or logs/<timestamp><suffix>/step_counts.npy; output goes to
+# results/combined_steps_boxplot.{png,pdf}, with the per-variant summary
+# statistics (mean, standard error, ...) in results/combined_steps_stats.csv;
+# runs that hit the instruction budget without reaching the target still
+# count with their full step count (e.g. 50 for the simulation), so a box
+# near the budget means the robot mostly failed to finish
 
 MEMORY_COLOR = "#4C72B0"
 NO_MEMORY_COLOR = "#DD8452"
 RANDOM_COLOR = "#999999"
+MEMORY_1CAM_COLOR = "#55A868"
 
 # last commit that still contained the limb run log CSVs
 LIMB_CSV_COMMIT = "01b3e60"
 
 # (experiment label, [(legend key, data source), ...]); order within a group
-# is left-to-right on the plot. A source ending in ".csv" is a run log CSV
-# with a "steps" column, anything else is a glob for run log directories.
+# is left-to-right on the plot; a source ending in ".csv" is a run log CSV
+# with a "steps" column, anything else is a glob for run log directories
 GROUPS = [
     (
         "Alhakami\net al. Limb",
@@ -63,8 +62,12 @@ GROUPS = [
     (
         "Clearpath Dingo\nSimulation",
         [
-            ("no_memory", "logs/*_sim_finished_no_memory"),
-            ("memory", "logs/*_sim_finished"),
+            ("no_memory", "results/isaac_sim_sim100_no_memory/mindstorm_run_log.csv"),
+            ("memory", "results/isaac_sim_sim100_memory/mindstorm_run_log.csv"),
+            (
+                "memory_1cam",
+                "results/isaac_sim_sim100_fw_only_memory/mindstorm_run_log.csv",
+            ),
         ],
     ),
 ]
@@ -73,48 +76,41 @@ COLORS = {
     "memory": MEMORY_COLOR,
     "no_memory": NO_MEMORY_COLOR,
     "random": RANDOM_COLOR,
+    "memory_1cam": MEMORY_1CAM_COLOR,
 }
 LABELS = {
     "memory": "Agent (with memory)",
     "no_memory": "Agent (no memory)",
     "random": "Random input",
+    "memory_1cam": "Agent (with memory, forward camera only)",
 }
 
 
-def load_csv_steps(path: str, exclude_completed_no_tag: bool) -> list[int]:
-    """Loads steps per episode from a run log CSV.
-
-    With ``exclude_completed_no_tag`` set, rows whose outcome is "completed"
-    but where the april tag was never seen are dropped. This is used for the
-    random-input runs, where such a row means the run was stopped without
-    the target actually being reached, so its step count is not comparable.
-    """
+def load_csv_steps(path: str) -> list[int]:
+    # steps per episode from a run log CSV; every row is kept, including the
+    # two random-input rows marked "completed" without a tag sighting, which
+    # were confirmed to be genuine completions
     if os.path.exists(path):
-        text = open(path).read()
+        with open(path, "r") as f:
+            text = f.read()
     else:
         text = subprocess.check_output(
             ["git", "show", f"{LIMB_CSV_COMMIT}:{path}"], text=True
         )
-    steps = []
+    steps = list()
     with io.StringIO(text) as f:
         for row in csv.DictReader(f):
-            if (
-                exclude_completed_no_tag
-                and row["outcome"] == "completed"
-                and row["april_tag_seen"] == "False"
-            ):
-                continue
             steps.append(int(row["steps"]))
     if not steps:
         print(f"warning: no usable rows in {path}")
     return steps
 
 
-def load_steps(pattern: str, key: str) -> list[int]:
-    """Loads one step count per run for the data source ``pattern``."""
+def load_steps(pattern: str) -> list[int]:
+    # one step count per run for the data source pattern
     if pattern.endswith(".csv"):
-        return load_csv_steps(pattern, exclude_completed_no_tag=(key == "random"))
-    steps = []
+        return load_csv_steps(pattern)
+    steps = list()
     for run_dir in sorted(glob.glob(pattern)):
         path = os.path.join(run_dir, "step_counts.npy")
         if not os.path.exists(path):
@@ -127,19 +123,19 @@ def load_steps(pattern: str, key: str) -> list[int]:
 
 
 def main() -> None:
-    all_data: list[list[int]] = []
-    all_positions: list[int] = []
-    all_colors: list[str] = []
-    group_midpoints: list[float] = []
-    group_labels: list[str] = []
-    stats_rows: list[dict] = []
+    all_data: list[list[int]] = list()
+    all_positions: list[int] = list()
+    all_colors: list[str] = list()
+    group_midpoints: list[float] = list()
+    group_labels: list[str] = list()
+    stats_rows: list[dict[str, Any]] = list()
 
     gap = 1  # extra positions skipped between experiment groups
     pos = 1
     for grp_label, entries in GROUPS:
         grp_positions = list(range(pos, pos + len(entries)))
         for key, pattern in entries:
-            data = load_steps(pattern, key)
+            data = load_steps(pattern)
             print(
                 f"{grp_label.replace(chr(10), ' ')} / {LABELS[key]}: "
                 f"n={len(data)} median={np.median(data) if data else float('nan'):.1f} "
@@ -154,8 +150,10 @@ def main() -> None:
                     "variant": LABELS[key],
                     "n": len(data),
                     "mean": round(float(np.mean(data)), 2) if data else "",
-                    "std": (
-                        round(float(np.std(data, ddof=1)), 2) if len(data) > 1 else ""
+                    "sem": (
+                        round(float(np.std(data, ddof=1) / np.sqrt(len(data))), 2)
+                        if len(data) > 1
+                        else ""
                     ),
                     "median": float(np.median(data)) if data else "",
                     "min": min(data) if data else "",
@@ -231,7 +229,7 @@ def main() -> None:
 
     ax.set_ylabel("Steps per Episode", fontsize=10)
     ax.set_title(
-        "Steps per Episode — All Experiments",
+        "Steps per Episode \u2014 All Experiments",
         fontsize=11,
         fontweight="bold",
         pad=6,
@@ -239,14 +237,15 @@ def main() -> None:
 
     handles = [
         mpatches.Patch(facecolor=COLORS[k], alpha=0.8, label=LABELS[k])
-        for k in ("memory", "no_memory", "random")
+        for k in ("memory", "memory_1cam", "no_memory", "random")
     ]
-    ax.legend(handles=handles, fontsize=9, loc="upper right")
+    ax.legend(handles=handles, fontsize=9, loc="upper left")
 
     plt.subplots_adjust(bottom=0.2)
     os.makedirs("results", exist_ok=True)
 
-    # summary statistics per variant; std is the sample standard deviation
+    # summary statistics per variant; sem is the standard error of the mean
+    # (sample standard deviation / sqrt(n))
     stats_path = "results/combined_steps_stats.csv"
     with open(stats_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(stats_rows[0].keys()))

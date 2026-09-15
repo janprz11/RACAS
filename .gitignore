@@ -259,7 +259,7 @@ wandb
 
 # runtime artifacts
 memory/
-distance_log.csv
+/distance_log.csv
 *.etli
 debug_*.png
 blackjack_episodes.csv
@@ -267,3 +267,18 @@ blackjack_render.png
 tools_used.txt
 history.history
 temp/ffmpeg_stderr.log
+
+# per-run distance logs written next to the code (distance_log<suffix>.csv);
+# the ones that feed the analysis live under results/
+/distance_log_*.csv
+random_stitched_run_*.png
+camera_*_upscaled.png
+
+# LaTeX build artefacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz

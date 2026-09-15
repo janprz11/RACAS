@@ -1,0 +1,11 @@
+timestamp,steps,outcome,elapsed_s,april_tag_seen
+2026-09-15 11:55:14,26,completed,1273.2,False
+2026-09-15 11:55:17,27,completed,1318.3,False
+2026-09-15 12:02:10,34,completed,1728.9,False
+2026-09-15 12:29:43,40,completed,2007.4,False
+2026-09-15 12:34:50,44,completed,2278.2,False
+2026-09-15 12:56:48,57,completed,2862.7,False
+2026-09-15 13:20:17,29,completed,1363.9,False
+2026-09-15 13:37:34,100,max_instructions,3726.0,False
+2026-09-15 13:39:52,26,completed,1132.4,False
+2026-09-15 13:53:08,100,max_instructions,4961.8,False

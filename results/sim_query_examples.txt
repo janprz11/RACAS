@@ -1,0 +1,28 @@
+# logs/2026-09-15T113321_sim100_memory_j1
+
+## search phase, step 2
+Analyze the current image from your assigned camera and report:
+
+1. Whether a wall-mounted fire extinguisher is visible.  
+2. If visible, provide:
+   - Its position in the image: left, center, or right.
+   - Apparent distance: near, medium, or far.
+   - Whether it is fully visible or partially occluded.
+   - The wall or nearby landmarks associated with it.
+3. If no extinguisher is visible, describe:
+   - Visible wall sections and openings that may reveal unexplored areas.
+   - Large objects that could obscure a wall-mounted extinguisher.
+4. For the forward camera specifically, state whether the path ahead is clear, partially obstructed, or blocked, and identify the nearest obstacle.
+
+Do not infer an extinguisher solely from color or shape. Low-resolution, blurred, distant, or partially obstructed views are unreliable for object identification. Report **“uncertain”** if there is suggestive but insufficient visual evidence, and **“not visible”** if the extinguisher is outside the field of view or no credible evidence is present. Do not guess.
+
+## approach phase, step 9
+For the current image from each camera, report:
+
+1. Whether a wall-mounted fire extinguisher is **visible**, **not visible**, or **uncertain**.
+2. If visible, identify its image location (**left/center/right**), apparent distance (**near/medium/far**), and whether it is fully visible or partly occluded.
+3. Describe nearby landmarks that confirm its identity and location, especially the orange storage rack, yellow rack guard, wrapped rectangular load, and wall.
+4. Assess the floor route toward it: state whether the path is clear and list any intervening obstacles, including their left/center/right positions.
+5. If the extinguisher is not visible, state which visible wall section or landmark offers the most promising direction for reacquiring it.
+
+Do not infer an object from color or context alone. Low-resolution, blurred, distant, cropped, or partially obstructed views are unreliable for identification. Report **“uncertain”** when identification is not confident and **“not visible”** when it is outside the usable field of view; do not guess.

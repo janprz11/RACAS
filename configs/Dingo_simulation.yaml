@@ -18,7 +18,7 @@ sim_robot_prim_name: "dingo"
 sim_target_prim_name: "SM_FireExtinguisher_02"
 sim_proximity_threshold: 1                        # distance in meters to trigger stop
 
-max_instructions: 50
+max_instructions: 100
 robot_file: "dingo_description"
 
 # simulation-specific prompts
