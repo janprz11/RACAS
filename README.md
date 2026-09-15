@@ -31,6 +31,8 @@ The system has been validated across structurally diverse platforms:
 ├── image_upscale.py             # camera image super-resolution
 ├── parse_robot_description.py   # robot description parser
 ├── color_print.py               # terminal output utilities
+├── plot_combined_boxplot.py     # steps-per-episode box plot across experiments
+├── analyze_sim_traces.py        # mechanistic statistics from the simulation run traces
 ├── configs/                     # Hydra configuration files
 ├── prompts/                     # prompt templates and per-robot prompts
 └── robots/                      # robot description files

@@ -75,7 +75,7 @@ class AbstractLargeModel(abc.ABC):
     @abc.abstractmethod
     def __init__(
         self, system_prompt: str | None = None, use_history: bool = True, **kwargs: Any
-    ):
+    ) -> None:
         pass
 
     @property
@@ -119,7 +119,7 @@ class AbstractLocalLLM(AbstractLLM):
         use_history: bool = True,
         device: Any = None,
         pipeline: transformers.Pipeline | None = None,
-    ):
+    ) -> None:
         # select the device
         if device is None and pipeline is not None:
             self._device = pipeline.device
@@ -174,7 +174,7 @@ class AbstractLocalLLM(AbstractLLM):
             pass
 
     @abc.abstractmethod
-    def _make_pipeline(self) -> None:
+    def _make_pipeline(self) -> transformers.Pipeline:
         pass
 
     @abc.abstractmethod
@@ -227,7 +227,7 @@ class AbstractLocalVLM(AbstractVLM):
         device: Any = None,
         model: Any = None,
         processor: Any = None,
-    ):
+    ) -> None:
         # select the device
         if device is None and model is not None:
             self._device = model.device
@@ -297,11 +297,11 @@ class AbstractLocalVLM(AbstractVLM):
             pass
 
     @abc.abstractmethod
-    def _make_model(self) -> None:
+    def _make_model(self) -> Any:
         pass
 
     @abc.abstractmethod
-    def _make_processor(self) -> None:
+    def _make_processor(self) -> Any:
         pass
 
     @abc.abstractmethod
@@ -356,7 +356,7 @@ class AbstractRemoteLLM(AbstractLLM):
         system_prompt: str | None = None,
         use_history: bool = True,
         client: Any = None,
-    ):
+    ) -> None:
         # set up API client and register lock and reference counter
         if client is not None:
             self._client = client
@@ -392,7 +392,7 @@ class AbstractRemoteLLM(AbstractLLM):
             pass
 
     @abc.abstractmethod
-    def _make_client(self) -> None:
+    def _make_client(self) -> Any:
         pass
 
     @abc.abstractmethod
@@ -441,7 +441,7 @@ class AbstractRemoteVLM(AbstractVLM):
         system_prompt: str | None = None,
         use_history: bool = True,
         client: Any = None,
-    ):
+    ) -> None:
         if client is not None:
             self._client = client
         else:
@@ -487,7 +487,7 @@ class AbstractRemoteVLM(AbstractVLM):
             pass
 
     @abc.abstractmethod
-    def _make_client(self) -> None:
+    def _make_client(self) -> Any:
         pass
 
     @abc.abstractmethod
@@ -544,14 +544,14 @@ class AbstractChatGPT(AbstractRemoteVLM):
         self, payload: list[dict[str, Any]], max_new_tokens: int = 256
     ) -> str:
         # reformat the payload to match the OpenAI API
-        messages = []
+        messages = list()
         for message in payload:
             if message["role"] == "system":
                 messages.append(
                     {"role": "system", "content": message["content"][0]["text"]}
                 )
             elif message["role"] == "user":
-                content = []
+                content = list()
                 for item in message["content"]:
                     if item["type"] == "text":
                         content.append({"type": "text", "text": item["text"]})
@@ -571,7 +571,7 @@ class AbstractChatGPT(AbstractRemoteVLM):
                                     },
                                 }
                             )
-                        except (OSError, IOError) as e:
+                        except OSError as e:
                             logging.warning(
                                 f"Failed to process image: {e}. Skipping image."
                             )

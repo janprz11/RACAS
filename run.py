@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: ascii -*-
 
+from collections.abc import Callable
 from color_print import cprint, BLUE, GRAY, YELLOW
 import csv
 from datetime import datetime
@@ -65,7 +66,7 @@ _TRANSIENT_API_ERRORS = (
 )
 
 
-def call_with_api_retry(fn, attempts: int, delay: float):
+def call_with_api_retry(fn: Callable[[], Any], attempts: int, delay: float) -> Any:
     for attempt in range(1, attempts + 1):
         try:
             return fn()
@@ -120,6 +121,44 @@ class Brain:
                 f"Unknown interface: {interface_name}. " "Set 'interface' in config."
             )
 
+    def _append_jsonl(self, jsonl_path: str, entry: dict[str, Any]) -> None:
+        with open(jsonl_path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def _append_run_log(
+        self,
+        run_log_file: str,
+        steps: int,
+        outcome: str,
+        elapsed: float,
+        april_tag_seen: bool,
+    ) -> None:
+        # append one outcome row to the per-case csv, creating it on first use
+        csv_log_dir = os.path.dirname(run_log_file)
+        if csv_log_dir:
+            os.makedirs(csv_log_dir, exist_ok=True)
+        file_exists = os.path.isfile(run_log_file)
+        with open(run_log_file, "a", newline="") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(
+                    ["timestamp", "steps", "outcome", "elapsed_s", "april_tag_seen"]
+                )
+            writer.writerow(
+                [
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                    steps,
+                    outcome,
+                    f"{elapsed:.1f}",
+                    april_tag_seen,
+                ]
+            )
+        cprint(
+            f"Run log appended to {run_log_file}: {steps} steps, {outcome}, "
+            f"april_tag_seen={april_tag_seen}",
+            color=GRAY,
+        )
+
     def _can_see_tag(self) -> bool:
         # stitch camera images and detect april tags in the grayscale frame
         self.update_images()
@@ -138,7 +177,31 @@ class Brain:
         )
         return TAG_ID in [tag.tag_id for tag in tags]
 
-    def _get_upscale_models(self) -> tuple:
+    def _create_run_log_dir(self) -> tuple[str, str]:
+        # per-run directory for the JSONL log and the per-step images
+        run_timestamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
+        run_log_dir = os.path.join(
+            "logs", run_timestamp + self.config.get("log_suffix", "")
+        )
+        os.makedirs(run_log_dir, exist_ok=True)
+        jsonl_path = os.path.join(run_log_dir, "run.jsonl")
+        cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
+        return run_log_dir, jsonl_path
+
+    def _flush_memory(self, mindstorm: Mindstorm) -> None:
+        # flush queued background memory updates last: this can take a while
+        # (it waits on pending curator LLM calls), so all log/result files
+        # are already safely on disk if the user interrupts again
+        try:
+            mindstorm.close()
+        except KeyboardInterrupt:
+            cprint(
+                "Memory flush interrupted; skipping remaining memory updates",
+                color=GRAY,
+                flush=True,
+            )
+
+    def _get_upscale_models(self) -> tuple[Any, Any, Any, Any]:
         # lazily load and cache the super-resolution models
         if not hasattr(self, "_upscale_models"):
             sr_device = self.config.get("upscale_device", "cuda:1")
@@ -151,6 +214,37 @@ class Brain:
                 processor_2x,
             )
         return self._upscale_models
+
+    def _save_final_images(self, result_dir: str, prefix: str) -> None:
+        # save the final stitched images under the next free run number
+        os.makedirs(result_dir, exist_ok=True)
+        indices = [
+            int(m.group(1))
+            for f in os.listdir(result_dir)
+            if (m := re.match(rf"{prefix}_(\d+)", f))
+        ]
+        run_number = max(indices, default=0) + 1
+        raw_path = os.path.join(result_dir, f"{prefix}_{run_number}.png")
+        self.stitch_images(upscale=False).save(raw_path)
+        cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
+        # the upscaled variant only differs when upscaling is actually enabled
+        if self._upscale_enabled():
+            upscaled_path = os.path.join(
+                result_dir, f"{prefix}_{run_number}_upscaled.png"
+            )
+            self.stitch_images(upscale=True).save(upscaled_path)
+            cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
+
+    def _upscale_enabled(self) -> bool:
+        # isaac sim renders at full resolution, so its frames are never upscaled
+        return (
+            self.config.get("upscale_images", False)
+            and self.config.get("interface") != "isaac_sim"
+        )
+
+    def _write_jsonl_summary(self, jsonl_path: str, summary: dict[str, Any]) -> None:
+        self._append_jsonl(jsonl_path, {"type": "summary", **summary})
+        cprint(f"JSONL run log finalised: {jsonl_path}", color=GRAY, flush=True)
 
     def close(self) -> None:
         self.interface.close()
@@ -168,13 +262,7 @@ class Brain:
         run_log_dir = None
         jsonl_path = None
         if save_logs:
-            run_timestamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
-            run_log_dir = os.path.join(
-                "logs", run_timestamp + self.config.get("log_suffix", "")
-            )
-            os.makedirs(run_log_dir, exist_ok=True)
-            jsonl_path = os.path.join(run_log_dir, "run.jsonl")
-            cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
+            run_log_dir, jsonl_path = self._create_run_log_dir()
 
         debug = self.config.get("debug", True)
 
@@ -245,8 +333,7 @@ class Brain:
                         "image": iter_image_name,
                     }
                     entry.update(mindstorm.last_interaction)
-                    with open(jsonl_path, "a") as f:
-                        f.write(json.dumps(entry) + "\n")
+                    self._append_jsonl(jsonl_path, entry)
 
                     # rewrite the action history and step count every step so
                     # they survive even a hard kill (SIGKILL) of the process
@@ -313,9 +400,7 @@ class Brain:
         # completed (e.g. isaac_sim: "completed" vs "max_instructions")
         elapsed = time.time() - start_time
         if self.interface.task_completed:
-            outcome = (
-                getattr(self.interface, "completion_reason", None) or "completed"
-            )
+            outcome = getattr(self.interface, "completion_reason", None) or "completed"
         elif interrupted:
             outcome = "interrupted"
         else:
@@ -331,75 +416,20 @@ class Brain:
                 "run_log_file",
                 os.path.join(result_dir, "mindstorm_run_log.csv"),
             )
-            csv_log_dir = os.path.dirname(run_log_file)
-            if csv_log_dir:
-                os.makedirs(csv_log_dir, exist_ok=True)
-            file_exists = os.path.isfile(run_log_file)
-            with open(run_log_file, "a", newline="") as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    writer.writerow(
-                        [
-                            "timestamp",
-                            "steps",
-                            "outcome",
-                            "elapsed_s",
-                            "april_tag_seen",
-                        ]
-                    )
-                writer.writerow(
-                    [
-                        time.strftime("%Y-%m-%d %H:%M:%S"),
-                        global_step,
-                        outcome,
-                        f"{elapsed:.1f}",
-                        april_tag_seen,
-                    ]
-                )
-            cprint(
-                f"Run log appended to {run_log_file}: {global_step} steps, "
-                f"{outcome}, april_tag_seen={april_tag_seen}",
-                color=GRAY,
+            self._append_run_log(
+                run_log_file, global_step, outcome, elapsed, april_tag_seen
+            )
+            self._write_jsonl_summary(
+                jsonl_path,
+                {
+                    "total_iterations": global_step,
+                    "outcome": outcome,
+                    "elapsed_s": round(elapsed, 1),
+                    "april_tag_seen": april_tag_seen,
+                },
             )
 
-            summary = {
-                "type": "summary",
-                "total_iterations": global_step,
-                "outcome": outcome,
-                "elapsed_s": round(elapsed, 1),
-            }
-            with open(jsonl_path, "a") as f:
-                f.write(json.dumps(summary) + "\n")
-            cprint(
-                f"JSONL run log finalised: {jsonl_path}",
-                color=GRAY,
-                flush=True,
-            )
-
-        # save final stitched images with run number
-        os.makedirs(result_dir, exist_ok=True)
-        indices = [
-            int(m.group(1))
-            for f in os.listdir(result_dir)
-            if (m := re.match(r"debug_stitched_image_run_(\d+)", f))
-        ]
-        run_number = max(indices, default=0) + 1
-        raw_path = os.path.join(
-            result_dir, f"debug_stitched_image_run_{run_number}.png"
-        )
-        self.stitch_images(upscale=False).save(raw_path)
-        cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
-        # the upscaled variant only differs when upscaling is actually enabled
-        if (
-            self.config.get("upscale_images", False)
-            and self.config.get("interface") != "isaac_sim"
-        ):
-            upscaled_path = os.path.join(
-                result_dir,
-                f"debug_stitched_image_run_{run_number}_upscaled.png",
-            )
-            self.stitch_images(upscale=True).save(upscaled_path)
-            cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
+        self._save_final_images(result_dir, "debug_stitched_image_run")
 
         step_counts.append(global_step)
         if self.config["save_step_counts"]:
@@ -409,17 +439,7 @@ class Brain:
             np.save(outfile, step_counts)
             cprint(f"Step counts saved to {outfile}", color=GRAY)
 
-        # flush queued background memory updates last: this can take a while
-        # (it waits on pending curator LLM calls), so all log/result files
-        # above are already safely on disk if the user interrupts again
-        try:
-            mindstorm.close()
-        except KeyboardInterrupt:
-            cprint(
-                "Memory flush interrupted; skipping remaining memory updates",
-                color=GRAY,
-                flush=True,
-            )
+        self._flush_memory(mindstorm)
 
     def run_mindstorm_random(self) -> None:
         # initialize mindstorm and load available tool names
@@ -438,13 +458,7 @@ class Brain:
         run_log_dir = None
         jsonl_path = None
         if save_logs:
-            run_timestamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
-            run_log_dir = os.path.join(
-                "logs", run_timestamp + self.config.get("log_suffix", "")
-            )
-            os.makedirs(run_log_dir, exist_ok=True)
-            jsonl_path = os.path.join(run_log_dir, "run.jsonl")
-            cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
+            run_log_dir, jsonl_path = self._create_run_log_dir()
 
         debug = self.config.get("debug", True)
 
@@ -488,8 +502,7 @@ class Brain:
                         "controller_response": controller_response,
                         "image": iter_image_name,
                     }
-                    with open(jsonl_path, "a") as f:
-                        f.write(json.dumps(entry) + "\n")
+                    self._append_jsonl(jsonl_path, entry)
 
                 if "task_complete" in controller_response.lower():
                     task_completed = True
@@ -525,103 +538,35 @@ class Brain:
 
         april_tag_seen = self._can_see_tag()
 
-        # save final stitched images
         # per-case results directory (override with 'result_dir' in config)
         result_dir = self.config.get(
             "result_dir",
             os.path.join("results", self.config["interface"] + "_random"),
         )
-        os.makedirs(result_dir, exist_ok=True)
-        indices = [
-            int(m.group(1))
-            for f in os.listdir(result_dir)
-            if (m := re.match(r"random_stitched_run_(\d+)", f))
-        ]
-        run_number = max(indices, default=0) + 1
-        raw_path = os.path.join(result_dir, f"random_stitched_run_{run_number}.png")
-        self.stitch_images(upscale=False).save(raw_path)
-        cprint(f"Saved raw stitched image to {raw_path}", color=GRAY)
-        # the upscaled variant only differs when upscaling is actually enabled
-        if (
-            self.config.get("upscale_images", False)
-            and self.config.get("interface") != "isaac_sim"
-        ):
-            upscaled_path = os.path.join(
-                result_dir,
-                f"random_stitched_run_{run_number}_upscaled.png",
-            )
-            self.stitch_images(upscale=True).save(upscaled_path)
-            cprint(f"Saved upscaled stitched image to {upscaled_path}", color=GRAY)
+        self._save_final_images(result_dir, "random_stitched_run")
 
         if save_logs:
             run_log_file = self.config.get(
                 "run_log_file", os.path.join(result_dir, "random_run_log.csv")
             )
-            csv_log_dir = os.path.dirname(run_log_file)
-            if csv_log_dir:
-                os.makedirs(csv_log_dir, exist_ok=True)
-            file_exists = os.path.isfile(run_log_file)
-            with open(run_log_file, "a", newline="") as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    writer.writerow(
-                        [
-                            "timestamp",
-                            "steps",
-                            "outcome",
-                            "elapsed_s",
-                            "april_tag_seen",
-                        ]
-                    )
-                writer.writerow(
-                    [
-                        time.strftime("%Y-%m-%d %H:%M:%S"),
-                        global_step,
-                        outcome,
-                        f"{elapsed:.1f}",
-                        april_tag_seen,
-                    ]
-                )
-            cprint(
-                f"Run log appended to {run_log_file}: {global_step} steps, {outcome}",
-                color=GRAY,
+            self._append_run_log(
+                run_log_file, global_step, outcome, elapsed, april_tag_seen
+            )
+            self._write_jsonl_summary(
+                jsonl_path,
+                {
+                    "total_iterations": global_step,
+                    "outcome": outcome,
+                    "elapsed_s": round(elapsed, 1),
+                    "april_tag_seen": april_tag_seen,
+                },
             )
 
-            summary = {
-                "type": "summary",
-                "total_iterations": global_step,
-                "outcome": outcome,
-                "elapsed_s": round(elapsed, 1),
-                "april_tag_seen": april_tag_seen,
-            }
-            with open(jsonl_path, "a") as f:
-                f.write(json.dumps(summary) + "\n")
-            cprint(
-                f"JSONL run log finalised: {jsonl_path}",
-                color=GRAY,
-                flush=True,
-            )
-
-        # flush queued background memory updates last: this can take a while
-        # (it waits on pending curator LLM calls), so all log/result files
-        # above are already safely on disk if the user interrupts again
-        try:
-            mindstorm.close()
-        except KeyboardInterrupt:
-            cprint(
-                "Memory flush interrupted; skipping remaining memory updates",
-                color=GRAY,
-                flush=True,
-            )
+        self._flush_memory(mindstorm)
 
     def stitch_images(self, upscale: bool = True) -> Image.Image:
         # determine tile dimensions based on interface type and upscale setting
-        interface_name = self.config.get("interface")
-        do_upscale = (
-            upscale
-            and self.config.get("upscale_images", False)
-            and interface_name != "isaac_sim"
-        )
+        do_upscale = upscale and self._upscale_enabled()
 
         num_cameras = len(self.current_images)
         do_crop = self.config.get("crop_images", False)
@@ -708,17 +653,13 @@ def main(config: DictConfig) -> None:
     except subprocess.SubprocessError:
         pass
 
-    for filename in [
-        "episode_returns_outfile",
-        "model_outfile",
-        "step_counts_outfile",
-    ]:
-        if filename in config:
-            if os.path.exists(config[filename]):
-                logging.warning(f"Overwriting {config[filename]}")
-            dirname = os.path.dirname(config[filename])
-            if dirname:
-                os.makedirs(dirname, exist_ok=True)
+    if "step_counts_outfile" in config:
+        outfile = config["step_counts_outfile"]
+        if os.path.exists(outfile):
+            logging.warning(f"Overwriting {outfile}")
+        dirname = os.path.dirname(outfile)
+        if dirname:
+            os.makedirs(dirname, exist_ok=True)
 
     # treat SIGTERM (VS Code debugger stop, `kill`) like Ctrl+C so runs
     # stopped that way still finalise their logs and results

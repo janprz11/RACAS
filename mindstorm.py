@@ -1,6 +1,6 @@
 # -*- coding: ascii -*-
 
-from backbone import *
+from backbone import ChatGPT41, ChatGPT55, ChatGPT56Sol, Llama11B, Llama11B_FP8
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
 from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
@@ -43,8 +43,6 @@ class Mindstorm:
             self.command_execution_event_template = infile.read()
         with open(self.config["object_detection_event_file"], "r") as infile:
             self.object_detection_event_template = infile.read()
-
-        # build pipelines
 
         # select the model class based on config
         available_models = {
@@ -92,7 +90,7 @@ class Mindstorm:
         )
 
         self.landmark_memory = LandmarkMemory()
-        loaded_history: list[dict] = []
+        loaded_history: list[dict[str, Any]] = list()
         start_step = 0
         if self.use_memory:
             if self.persistent_memory and os.path.exists(self.memory_file):
@@ -148,13 +146,13 @@ class Mindstorm:
         # background memory updates: a single worker preserves event ordering
         # and is the sole writer of environment_memory
         self._memory_executor = ThreadPoolExecutor(max_workers=1)
-        self._pending_memory_futures = []
+        self._pending_memory_futures = list()
 
         # set externally by the interface via run.py
         self.robot_position_str = "Position tracking not available."
 
         # stores structured data from the most recent __call__
-        self.last_interaction = {}
+        self.last_interaction = dict()
         # the previous step's <think> reasoning, fed back into the next
         # system prompt so the controller can continue its own plans
         self.last_thinking = "(none yet - this is the first step)"
@@ -175,7 +173,7 @@ class Mindstorm:
         )
 
         self.monitors = dict()
-        self.simulation_images = {}
+        self.simulation_images = dict()
 
         # load AI upscale models if enabled
         upscale_models = None
@@ -237,7 +235,7 @@ class Mindstorm:
         )
         # query all monitors concurrently; each owns its pipeline clone and
         # runs statelessly, so the calls are independent
-        active_monitors = []
+        active_monitors = list()
         for name, monitor in self.monitors.items():
             sim_image = self.simulation_images.get(name)
             if sim_image is None and monitor.current_image is None:
@@ -250,9 +248,7 @@ class Mindstorm:
 
         monitor_responses = list()
         if active_monitors:
-            max_workers = self.config.get(
-                "max_parallel_monitors", len(active_monitors)
-            )
+            max_workers = self.config.get("max_parallel_monitors", len(active_monitors))
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
                     executor.submit(
@@ -324,7 +320,7 @@ class Mindstorm:
             return think_match.group(1).strip()
         return ""
 
-    def _generate_robot_description(self, pipeline: Any) -> str | None:
+    def _generate_robot_description(self, pipeline: Any) -> str:
         sdf_file_path = self.config.get("robot_sdf_file")
         if not sdf_file_path or not os.path.exists(sdf_file_path):
             return "Unknown robot."
@@ -335,9 +331,11 @@ class Mindstorm:
 
         detailed_description = format_for_llm(robot_data)
 
-        temp_pipeline = pipeline
-        temp_pipeline.reset(
-            system_prompt="You are a helpful assistant that creates simplified descriptions of robots based on their technical specifications",
+        pipeline.reset(
+            system_prompt=(
+                "You are a helpful assistant that creates simplified descriptions "
+                "of robots based on their technical specifications"
+            ),
             use_history=False,
         )
 
@@ -345,9 +343,7 @@ class Mindstorm:
             parser_prompt = infile.read()
 
         formatted_prompt = parser_prompt.format(description=detailed_description)
-        simplified_description = temp_pipeline(formatted_prompt, max_new_tokens=2048)
-
-        return simplified_description
+        return pipeline(formatted_prompt, max_new_tokens=2048)
 
     def _history_for_prompt(self) -> str:
         # the controller only receives the operation log when memory is
@@ -358,7 +354,7 @@ class Mindstorm:
         return self._render_react_history()
 
     def _render_react_history(self) -> str:
-        lines = []
+        lines = list()
         for entry in self._action_history:
             if entry.get("new_run"):
                 lines.append("--- new run started ---")
@@ -441,9 +437,6 @@ class Mindstorm:
         self._memory_executor.shutdown(wait=True)
         self._save_memory()
 
-    def get_all_current_images(self) -> list[Image.Image | None]:
-        return [monitor.get_current_image() for monitor in self.monitors.values()]
-
     def record_action_result(self, result: str | None) -> None:
         # fill in the execution result for the most recent action; called by
         # run.py after the interface has executed the command
@@ -453,7 +446,7 @@ class Mindstorm:
     def set_simulation_images(self, images: dict[str, Image.Image]) -> None:
         self.simulation_images = images
 
-    def update_memory_with_event(self, event_info: dict) -> None:
+    def update_memory_with_event(self, event_info: dict[str, Any]) -> None:
         if (
             not self.use_memory
             or not self.config.get("enable_memory_updates", True)
@@ -462,8 +455,6 @@ class Mindstorm:
             return
 
         event_type = event_info.get("type", "unknown")
-        event_message = ""
-
         if event_type == "command_execution":
             command = event_info.get("command", "unknown command")
             result = event_info.get("result", "No result returned")
@@ -507,7 +498,7 @@ class Monitor:
         pipeline: Any,
         monitor_system_prompt: str,
         meta_analysis_prompt: str,
-        upscale_models: tuple | None = None,
+        upscale_models: tuple[Any, Any, Any, Any] | None = None,
     ) -> None:
         self.camera_name = camera_name
         self.pipeline = pipeline
@@ -526,7 +517,8 @@ class Monitor:
         image: Image.Image | None = None,
         n_runs: int = 3,
     ) -> str:
-        self._update_image(image=image)
+        if image is not None:
+            self.current_image = image
 
         # upscale into a local copy; current_image keeps the raw frame so a
         # camera dropout never re-upscales an already-upscaled image
@@ -572,16 +564,3 @@ class Monitor:
             return meta_result
         else:
             return responses[0]
-
-    def _update_image(self, image: Image.Image | None = None) -> None:
-        if image is not None:
-            self.set_current_image(image)
-
-    def get_current_image(self) -> Image.Image | None:
-        if self.current_image is not None:
-            return self.current_image.copy()
-        else:
-            return None
-
-    def set_current_image(self, image: Image.Image) -> None:
-        self.current_image = image

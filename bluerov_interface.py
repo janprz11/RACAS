@@ -3,24 +3,29 @@
 from color_print import cprint, BLUE
 import cv2
 import numpy as np
+import os
 from PIL import Image
 from pymavlink import mavutil
+import select
+import subprocess
 import threading
 import time
 from typing import Any
 
-# ardusub flight modes
+# ardusub flight mode
 DEPTH_HOLD_MODE = 2
-MANUAL_MODE = 19
-STABILIZE_MODE = 0
-
-# manual control value range
-THRUST_MAX = 1000
-THRUST_MIN = -1000
-THRUST_NEUTRAL = 0
 
 # camera key used by the monitor system
 CAMERA_NAME = "rov_fw_camera"
+
+# ffmpeg reads the RTP stream through this session description and logs
+# next to it
+SDP_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "bluerov_stream.sdp"
+)
+FFMPEG_STDERR_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "ffmpeg_stderr.log"
+)
 
 
 class BlueROVInterface:
@@ -28,7 +33,7 @@ class BlueROVInterface:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.task_completed = False
-        self.current_images: dict[str, Image.Image] = {}
+        self.current_images: dict[str, Image.Image] = dict()
         self._running = False
         self._latest_frame = None
         self._frame_lock = threading.Lock()
@@ -75,12 +80,6 @@ class BlueROVInterface:
 
     def _camera_loop(self) -> None:
         # launch ffmpeg subprocess and continuously read decoded frames
-        import os
-        import subprocess
-
-        sdp_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "bluerov_stream.sdp"
-        )
         width, height = 512, 512
         frame_bytes = width * height * 3
 
@@ -99,7 +98,7 @@ class BlueROVInterface:
             "-analyzeduration",
             "1000000",
             "-i",
-            sdp_path,
+            SDP_PATH,
             # emit exactly one output frame per decoded frame; without this
             # ffmpeg treats rawvideo output as constant-frame-rate and, when
             # the short probe fails to estimate the stream's rate, duplicates
@@ -116,18 +115,13 @@ class BlueROVInterface:
             "-sn",
             "-",
         ]
-        import select
-
-        stderr_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "ffmpeg_stderr.log"
-        )
         print(f"Starting ffmpeg capture: {' '.join(cmd)}", flush=True)
 
         # outer loop respawns ffmpeg whenever it exits or the stream stalls,
         # so a dropped stream freezes the feed for at most stall_timeout
         stall_timeout = 10.0
         while self._running:
-            with open(stderr_path, "ab") as stderr_file:
+            with open(FFMPEG_STDERR_PATH, "ab") as stderr_file:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -166,7 +160,7 @@ class BlueROVInterface:
             if self._running:
                 cprint(
                     f"[ROV] Camera stream interrupted ({reason}); "
-                    f"restarting ffmpeg (stderr in {stderr_path})",
+                    f"restarting ffmpeg (stderr in {FFMPEG_STDERR_PATH})",
                     color=BLUE,
                     flush=True,
                 )
@@ -284,13 +278,7 @@ class BlueROVInterface:
         # kill any ffmpeg left over from a previous run (e.g. one stopped in
         # the debugger, where close() never ran); a stale instance keeps the
         # UDP video port bound so our ffmpeg would receive nothing
-        import os
-        import subprocess
-
-        sdp_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "bluerov_stream.sdp"
-        )
-        result = subprocess.run(["pkill", "-f", sdp_path], capture_output=True)
+        result = subprocess.run(["pkill", "-f", SDP_PATH], capture_output=True)
         if result.returncode == 0:
             print("Killed stale ffmpeg from a previous run", flush=True)
             time.sleep(0.5)  # let the socket close before our ffmpeg binds

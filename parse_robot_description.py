@@ -7,7 +7,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 
-def format_for_llm(robot_data: dict | None) -> str:
+def format_for_llm(robot_data: dict[str, Any] | None) -> str:
     if not robot_data:
         return "Could not parse robot data."
 
@@ -109,7 +109,7 @@ def parse_args() -> dict[str, Any]:
     return vars(parser.parse_args())
 
 
-def parse_pose(pose_element: ET.Element | None) -> dict | None:
+def parse_pose(pose_element: ET.Element | None) -> dict[str, float] | None:
     # split pose text into position and orientation components
     if pose_element is not None and pose_element.text:
         parts = pose_element.text.split()
@@ -125,7 +125,7 @@ def parse_pose(pose_element: ET.Element | None) -> dict | None:
     return None
 
 
-def parse_sdf(sdf_file_path: str) -> dict | None:
+def parse_sdf(sdf_file_path: str) -> dict[str, Any] | None:
     if not os.path.exists(sdf_file_path):
         print(f"ERROR: SDF file not found at {sdf_file_path}")
         return None
@@ -146,9 +146,9 @@ def parse_sdf(sdf_file_path: str) -> dict | None:
     # initialize the robot data structure
     robot_data = {
         "model_name": model.get("name", "unnamed_model"),
-        "links": {},
-        "joints": {},
-        "cameras": {},
+        "links": dict(),
+        "joints": dict(),
+        "cameras": dict(),
     }
 
     # extract links
@@ -219,7 +219,7 @@ def parse_sdf(sdf_file_path: str) -> dict | None:
                         "type": sensor_type,
                         "update_rate": sensor.findtext("update_rate", "unknown"),
                         "pose_relative_to_link": None,
-                        "camera_params": {},
+                        "camera_params": dict(),
                     }
 
                     pose_elem = sensor.find("pose")

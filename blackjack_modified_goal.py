@@ -5,6 +5,7 @@ from gymnasium import spaces
 from gymnasium.error import DependencyNotInstalled
 import numpy as np
 import os
+from typing import Any
 
 
 def cmp(a: float, b: float) -> float:
@@ -12,11 +13,11 @@ def cmp(a: float, b: float) -> float:
 
 
 # 1 = ace, 2-10 = number cards, jack/queen/king = 10
-deck = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10]
+DECK = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10]
 
 
 def draw_card(np_random: np.random.Generator) -> int:
-    return int(np_random.choice(deck))
+    return int(np_random.choice(DECK))
 
 
 def draw_hand(np_random: np.random.Generator) -> list[int]:
@@ -72,9 +73,6 @@ class BlackjackEnv(gym.Env):
         self.sab = sab
         self.render_mode = render_mode
 
-    def _get_dealer_obs(self) -> tuple[int, int, int]:
-        return (sum_hand(self.dealer), self.dealer[0], usable_ace(self.dealer))
-
     def _get_obs(self) -> tuple[int, int, int]:
         return (sum_hand(self.player), self.dealer[0], usable_ace(self.player))
 
@@ -129,13 +127,11 @@ class BlackjackEnv(gym.Env):
 
         def get_image(path: str) -> pygame.Surface:
             cwd = os.path.dirname(__file__)
-            image = pygame.image.load(os.path.join(cwd, path))
-            return image
+            return pygame.image.load(os.path.join(cwd, path))
 
         def get_font(path: str, size: int) -> pygame.font.Font:
             cwd = os.path.dirname(__file__)
-            font = pygame.font.Font(os.path.join(cwd, path), size)
-            return font
+            return pygame.font.Font(os.path.join(cwd, path), size)
 
         # render dealer label, visible card, and hidden card
         small_font = get_font(
@@ -213,8 +209,8 @@ class BlackjackEnv(gym.Env):
     def reset(
         self,
         seed: int | None = None,
-        options: dict | None = None,
-    ) -> tuple[tuple[int, int, int], dict]:
+        options: dict[str, Any] | None = None,
+    ) -> tuple[tuple[int, int, int], dict[str, Any]]:
         # deal initial hands and assign a random suit to the dealer's top card
         super().reset(seed=seed)
         self.dealer = draw_hand(self.np_random)
@@ -234,9 +230,11 @@ class BlackjackEnv(gym.Env):
 
         if self.render_mode == "human":
             self.render()
-        return self._get_obs(), {}
+        return self._get_obs(), dict()
 
-    def step(self, action: int) -> tuple[tuple[int, int, int], float, bool, bool, dict]:
+    def step(
+        self, action: int
+    ) -> tuple[tuple[int, int, int], float, bool, bool, dict[str, Any]]:
         assert self.action_space.contains(action)
         if action:  # hit: add a card to players hand and return
             self.player.append(draw_card(self.np_random))

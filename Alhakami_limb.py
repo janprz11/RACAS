@@ -4,7 +4,6 @@ from brain import str2mac, mac2str
 from brain.brain_buffer import BrainBuffer
 from brain.brain_interface import BrainInterface
 from color_print import cprint, BLUE
-from datetime import datetime
 from io import BytesIO
 import logging
 from numpy import clip
@@ -14,16 +13,37 @@ import time
 from typing import Any
 
 
+def _silence_brain_loggers() -> None:
+    # the brain and routing loggers configure themselves during initialize()
+    # and again from the receiver thread, so this runs more than once
+    for name in list(logging.root.manager.loggerDict):
+        if name.startswith(("brain", "routing_utilities")):
+            logger = logging.getLogger(name)
+            logger.setLevel(logging.CRITICAL)
+            logger.disabled = True
+            for handler in logger.handlers[:]:
+                logger.removeHandler(handler)
+
+
+def _zero_position() -> dict[str, float]:
+    return {
+        "x_axis": 0.0,
+        "y_axis": 0.0,
+        "z_rotation": 0.0,
+        "finger_position": 0.0,
+    }
+
+
 class AlhakamLimbInterface:
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.task_completed = False
         self.movement_intensity = 0.5
-        self.current_images: dict[str, Image.Image] = {}
+        self.current_images: dict[str, Image.Image] = dict()
 
         # servo position tracking
-        self.servo_positions: dict[str, float] = {}
+        self.servo_positions: dict[str, float] = dict()
         self.inner_lr_servo = ""
         self.outer_lr_servo = ""
         self.updown_servo = ""
@@ -41,19 +61,11 @@ class AlhakamLimbInterface:
                 self.finger_servo = servos_list[0]
 
         # robot position tracking (soft tracker for system prompt)
-        self.robot_position = {
-            "x_axis": 0.0,
-            "y_axis": 0.0,
-            "z_rotation": 0.0,
-            "finger_position": 0.0,
-        }
+        self.robot_position = _zero_position()
 
         # load robot position template
         with open(self.config["robot_position_template_file"], "r") as infile:
             self.robot_position_template = infile.read()
-
-        # tool usage tracking
-        self.tools_used: list[dict[str, Any]] = list()
 
         # mac registration tracking
         self._registered_macs: set[str] = set()
@@ -68,16 +80,7 @@ class AlhakamLimbInterface:
         self.brain_interface.config["queue_size"] = self.config["queue_size"]
         self.brain_interface.new_mac_callback = self.brain_buffer.new_mac_callback
         self.brain_interface.initialize(config=config)
-
-        # suppress brain/routing loggers that configure themselves during
-        # initialize(); lazy import means we have to silence them here
-        for _name in list(logging.root.manager.loggerDict):
-            if _name.startswith(("brain", "routing_utilities")):
-                _lg = logging.getLogger(_name)
-                _lg.setLevel(logging.CRITICAL)
-                _lg.disabled = True
-                for _h in _lg.handlers[:]:
-                    _lg.removeHandler(_h)
+        _silence_brain_loggers()
 
         # pre-register dummy MAC addresses if any
         if "dummy_mac_addresses" in self.config:
@@ -107,30 +110,9 @@ class AlhakamLimbInterface:
             time.sleep(0.01)
         time.sleep(5)
         print("All MAC addresses registered successfully")
-
-        # re-suppress brain loggers; the receiver thread adds its own
-        # handlers after initialize()
-        for _name in list(logging.root.manager.loggerDict):
-            if _name.startswith(("brain", "routing_utilities")):
-                _lg = logging.getLogger(_name)
-                _lg.setLevel(logging.CRITICAL)
-                _lg.disabled = True
-                for _h in _lg.handlers[:]:
-                    _lg.removeHandler(_h)
+        _silence_brain_loggers()
 
         self.zero_servos()
-
-    def _log_tool_usage(
-        self, tool_name: str, parameters: dict[str, Any] | None = None
-    ) -> None:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        # build tool record
-        tool_record = {
-            "timestamp": timestamp,
-            "tool_name": tool_name,
-            "parameters": parameters or {},
-        }
-        self.tools_used.append(tool_record)
 
     def _new_mac(self, mac: bytes, queue: object) -> None:
         mac_str = mac2str(mac)
@@ -169,7 +151,6 @@ class AlhakamLimbInterface:
 
     def bend_finger(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("bend_finger", {"intensity": intensity})
 
         new_finger_position = self.robot_position["finger_position"] - intensity
         if new_finger_position < -1.0:
@@ -234,7 +215,6 @@ class AlhakamLimbInterface:
 
     def extend_finger(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("extend_finger", {"intensity": intensity})
 
         new_finger_position = self.robot_position["finger_position"] + intensity
         if new_finger_position > 1.0:
@@ -258,9 +238,6 @@ class AlhakamLimbInterface:
             / 2,
         )
         return "Extending finger"
-
-    def format_robot_position(self) -> str:
-        return self.robot_position_template.format(**self.robot_position)
 
     def get_camera_images(self) -> dict[str, Image.Image]:
         # drain each camera buffer and keep only the latest image
@@ -286,11 +263,10 @@ class AlhakamLimbInterface:
         return self.current_images
 
     def get_robot_position_str(self) -> str:
-        return self.format_robot_position()
+        return self.robot_position_template.format(**self.robot_position)
 
     def move_down(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("move_down", {"intensity": intensity})
 
         new_y_position = self.robot_position["y_axis"] - intensity
         if new_y_position < -1.0:
@@ -317,7 +293,6 @@ class AlhakamLimbInterface:
 
     def move_left(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("move_left", {"intensity": intensity})
 
         new_x_position = self.robot_position["x_axis"] - intensity
         if new_x_position < -1.0:
@@ -344,7 +319,6 @@ class AlhakamLimbInterface:
 
     def move_right(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("move_right", {"intensity": intensity})
 
         new_x_position = self.robot_position["x_axis"] + intensity
         if new_x_position > 1.0:
@@ -371,7 +345,6 @@ class AlhakamLimbInterface:
 
     def move_up(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("move_up", {"intensity": intensity})
 
         new_y_position = self.robot_position["y_axis"] + intensity
         if new_y_position > 1.0:
@@ -397,13 +370,7 @@ class AlhakamLimbInterface:
         return "Moving up"
 
     def reset_position(self) -> str:
-        self._log_tool_usage("reset_position")
-        self.robot_position = {
-            "x_axis": 0.0,
-            "y_axis": 0.0,
-            "z_rotation": 0.0,
-            "finger_position": 0.0,
-        }
+        self.robot_position = _zero_position()
         if "servos" in self.config:
             for mac in self.config["servos"].values():
                 self._update_servo_position(mac, 0.0)
@@ -411,7 +378,6 @@ class AlhakamLimbInterface:
 
     def rotate_left(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("rotate_left", {"intensity": intensity})
 
         new_z_rotation = self.robot_position["z_rotation"] + intensity
         if new_z_rotation > 1.0:
@@ -438,7 +404,6 @@ class AlhakamLimbInterface:
 
     def rotate_right(self, intensity: float | None = None) -> str:
         intensity = intensity if intensity is not None else self.movement_intensity
-        self._log_tool_usage("rotate_right", {"intensity": intensity})
 
         new_z_rotation = self.robot_position["z_rotation"] - intensity
         if new_z_rotation < -1.0:
@@ -465,7 +430,6 @@ class AlhakamLimbInterface:
 
     def task_complete(self) -> str:
         logging.info("Task completion signal received")
-        self._log_tool_usage("task_complete")
         self.task_completed = True
         return "Task completed successfully - terminating program"
 
@@ -478,10 +442,5 @@ class AlhakamLimbInterface:
             time.sleep(0.1)
         time.sleep(self.config.get("sleep", 1))
         self.servo_positions = {mac: 0.0 for mac in self.config["servos"].values()}
-        self.robot_position = {
-            "x_axis": 0.0,
-            "y_axis": 0.0,
-            "z_rotation": 0.0,
-            "finger_position": 0.0,
-        }
+        self.robot_position = _zero_position()
         cprint("\n Zeroed servos", color=BLUE)

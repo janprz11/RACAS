@@ -5,7 +5,11 @@
 from color_print import cprint, BLUE, GRAY
 import numpy as np
 from PIL import Image
+import traceback
 from typing import Any
+
+# fill colour of the frame handed out while a camera has no data
+PLACEHOLDER_GRAY = (128, 128, 128)
 
 
 class IsaacSimInterface:
@@ -17,9 +21,8 @@ class IsaacSimInterface:
         self.world = None
         self.stage = None
         self.timeline = None
-        self.current_images = {}
-        self.camera_paths = {}
-        self.cameras = {}
+        self.current_images = dict()
+        self.cameras = dict()
 
         self.task_completed = False
         # why task_completed was set: "completed" (reached the target) or
@@ -102,10 +105,10 @@ class IsaacSimInterface:
 
         # add light source if not present
         if not self.stage.GetPrimAtPath("/DistantLight"):
-            distantLight = UsdLux.DistantLight.Define(
+            distant_light = UsdLux.DistantLight.Define(
                 self.stage, Sdf.Path("/DistantLight")
             )
-            distantLight.CreateIntensityAttr(500)
+            distant_light.CreateIntensityAttr(500)
 
         self.world = World(stage_units_in_meters=1.0)
 
@@ -135,6 +138,9 @@ class IsaacSimInterface:
 
     def _rotate_right(self) -> str:
         return self._run_action(self.var_right, "Rotating right", self.action_steps)
+
+    def _placeholder_image(self) -> Image.Image:
+        return Image.new("RGB", (self.cam_width, self.cam_height), PLACEHOLDER_GRAY)
 
     def _run_action(self, var: Any, label: str, steps: int) -> str:
         # activate the action variable, step the simulation, then deactivate
@@ -179,8 +185,6 @@ class IsaacSimInterface:
                 continue
 
             camera_path = str(camera_prim.GetPath())
-            self.camera_paths[cam_name] = camera_path
-
             cam_sensor = Camera(
                 prim_path=camera_path,
                 resolution=(self.cam_width, self.cam_height),
@@ -297,12 +301,6 @@ class IsaacSimInterface:
 
         self._setup_cameras()
 
-    def check_proximity(self) -> bool:
-        distance = self.get_distance_to_target()
-        if distance is None:
-            return False
-        return distance <= self.proximity_threshold
-
     def close(self) -> None:
         print("Closing Isaac Sim...", flush=True)
         if self.simulation_app is not None:
@@ -350,7 +348,7 @@ class IsaacSimInterface:
         return result
 
     def get_camera_images(self) -> dict[str, Image.Image]:
-        images = {}
+        images = dict()
 
         # step multiple frames so all render products resolve
         for _ in range(len(self.cameras) + 1):
@@ -377,11 +375,7 @@ class IsaacSimInterface:
                         color=GRAY,
                         flush=True,
                     )
-                    images[cam_name] = Image.new(
-                        "RGB",
-                        (self.cam_width, self.cam_height),
-                        (128, 128, 128),
-                    )
+                    images[cam_name] = self._placeholder_image()
 
             except Exception as e:
                 cprint(
@@ -389,14 +383,8 @@ class IsaacSimInterface:
                     color=GRAY,
                     flush=True,
                 )
-                import traceback
-
                 traceback.print_exc()
-                images[cam_name] = Image.new(
-                    "RGB",
-                    (self.cam_width, self.cam_height),
-                    (128, 128, 128),
-                )
+                images[cam_name] = self._placeholder_image()
 
         self.current_images = images
 
@@ -429,11 +417,6 @@ class IsaacSimInterface:
             flush=True,
         )
         return distance
-
-    def is_running(self) -> bool:
-        if self.simulation_app is None:
-            return False
-        return self.simulation_app.is_running() and not self.simulation_app.is_exiting()
 
     def step(self) -> None:
         if self.world is not None:

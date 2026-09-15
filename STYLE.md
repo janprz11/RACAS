@@ -12,7 +12,7 @@ This file describes the style that should be adhered to when writing Python file
 ## Comments
 
 - Do not use docstrings.
-- Except for docstrings, comments should start with a lowercase letter and are not full sentences. However, they should still use proper articles.
+- Comments start with a lowercase letter and are not full sentences, but do use articles properly.
 - Use semicolons to separate different parts of a comment if needed.
 - Inline comments have two spaces before the `#`.
 - Use single-line comments to describe what a block of code does, written in present tense.

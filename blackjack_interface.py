@@ -1,5 +1,7 @@
 # -*- coding: ascii -*-
 
+from blackjack_modified_goal import BlackjackEnv
+from blackjack_wrapper import BlackjackWrapper
 import csv
 import numpy as np
 from PIL import Image
@@ -9,9 +11,6 @@ from typing import Any
 class BlackjackInterface:
 
     def __init__(self, config: dict[str, Any]) -> None:
-        # lazy import to avoid circular dependency
-        from blackjack_wrapper import BlackjackWrapper
-
         self.config = config
         self.task_completed = False
         self.last_outcome: dict[str, Any] | None = None
@@ -41,8 +40,6 @@ class BlackjackInterface:
 
         # create the blackjack environment
         if self.use_blackjack_42:
-            from blackjack_modified_goal import BlackjackEnv
-
             print("Using Blackjack-42 variant with a goal of 42 instead of 21")
             self.env = BlackjackWrapper(
                 env_class=BlackjackEnv,
@@ -182,7 +179,7 @@ class BlackjackInterface:
             image = Image.new("RGB", (600, 400), (0, 100, 0))
         return {"blackjack_table": image}
 
-    def get_pending_events(self) -> list:
+    def get_pending_events(self) -> list[dict[str, Any]]:
         if self.last_outcome is not None:
             events = [self.last_outcome]
             self.last_outcome = None

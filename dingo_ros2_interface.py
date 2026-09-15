@@ -1,15 +1,16 @@
 # -*- coding: ascii -*-
 
-# Talks to the Dingo DO100 through the Foxglove SDK websocket server the
+# talks to the Dingo DO100 through the Foxglove SDK websocket server the
 # robot exposes on port 8765 (subprotocol "foxglove.sdk.v1") instead of
-# ROS 2 DDS.  As of 2026-08-30 the robot's Fast DDS never completes
+# ROS 2 DDS; as of 2026-08-30 the robot's Fast DDS never completes
 # endpoint discovery with the laptop's CycloneDDS (SEDP livelock), and
 # the laptop's Humble Fast DDS cannot parse the robot's Jazzy discovery
-# data, so DDS is unusable from this machine.  The websocket carries the
-# same CDR-encoded ROS messages over TCP: camera frames in, cmd_vel out.
+# data, so DDS is unusable from this machine; the websocket carries the
+# same CDR-encoded ROS messages over TCP: camera frames in, cmd_vel out
 
-from color_print import cprint, BLUE, GRAY
 import asyncio
+from color_print import cprint, BLUE, GRAY
+import cv2
 import json
 import numpy as np
 from PIL import Image
@@ -17,6 +18,7 @@ import struct
 import threading
 import time
 from typing import Any
+import websockets
 
 # server -> client binary opcode for a message on a subscribed channel:
 # opcode(1) subscriptionId(u32) receiveTimestamp(u64) payload
@@ -26,37 +28,21 @@ _SERVER_MSG_DATA = 0x01
 _CLIENT_MSG_DATA = 0x01
 _CMD_VEL_CHANNEL_ID = 1
 
+# fill colour of the frame handed out while a camera has no data
+PLACEHOLDER_GRAY = (128, 128, 128)
+
 
 class _CdrReader:
     # minimal XCDR1 little-endian reader, offsets relative to the start
     # of the serialized body (after the 4-byte encapsulation header)
     def __init__(self, payload: bytes) -> None:
         if payload[:2] not in (b"\x00\x01", b"\x00\x03"):
-            raise ValueError(
-                f"unsupported CDR encapsulation {payload[:2].hex()}"
-            )
+            raise ValueError(f"unsupported CDR encapsulation {payload[:2].hex()}")
         self.buf = payload[4:]
         self.off = 0
 
     def _align(self, n: int) -> None:
         self.off = (self.off + n - 1) // n * n
-
-    def uint8(self) -> int:
-        v = self.buf[self.off]
-        self.off += 1
-        return v
-
-    def uint32(self) -> int:
-        self._align(4)
-        v = struct.unpack_from("<I", self.buf, self.off)[0]
-        self.off += 4
-        return v
-
-    def string(self) -> str:
-        n = self.uint32()  # length including NUL terminator
-        v = self.buf[self.off : self.off + n - 1].decode(errors="replace")
-        self.off += n
-        return v
 
     def bytes_seq(self) -> bytes:
         n = self.uint32()
@@ -68,6 +54,23 @@ class _CdrReader:
         self.uint32()  # stamp.sec
         self.uint32()  # stamp.nanosec
         self.string()  # frame_id
+
+    def string(self) -> str:
+        n = self.uint32()  # length including NUL terminator
+        v = self.buf[self.off : self.off + n - 1].decode(errors="replace")
+        self.off += n
+        return v
+
+    def uint32(self) -> int:
+        self._align(4)
+        v = struct.unpack_from("<I", self.buf, self.off)[0]
+        self.off += 4
+        return v
+
+    def uint8(self) -> int:
+        v = self.buf[self.off]
+        self.off += 1
+        return v
 
 
 def _twist_stamped_cdr(linear_x: float, angular_z: float, frame_id: str) -> bytes:
@@ -87,42 +90,39 @@ class DingoROS2Interface:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.task_completed = False
-        self.current_images: dict[str, Image.Image] = {}
+        self.current_images: dict[str, Image.Image] = dict()
         self._frame_lock = threading.Lock()
         # cam name -> (CDR payload, arrival time); decoded lazily so the
         # websocket thread never spends time in jpeg decode
-        self._latest_buffers: dict[str, bytes] = {}
-        self._frame_times: dict[str, float] = {}
-        self._decoded_at: dict[str, float] = {}
-        self._decoded_frames: dict[str, np.ndarray] = {}
+        self._latest_buffers: dict[str, bytes] = dict()
+        self._frame_times: dict[str, float] = dict()
+        self._decoded_at: dict[str, float] = dict()
+        self._decoded_frames: dict[str, np.ndarray] = dict()
         self._warned_encodings: set[str] = set()
 
         # read configurable parameters from config
-        self.server_url = config.get(
-            "ros2_foxglove_url", "ws://192.168.0.112:8765"
-        )
+        self.server_url = config.get("ros2_foxglove_url", "ws://192.168.0.112:8765")
         self.cmd_vel_topic = config.get("ros2_cmd_vel_topic", "/cmd_vel")
         self.linear_speed = config.get("ros2_linear_speed", 0.3)
         self.angular_speed = config.get("ros2_angular_speed", 0.3)
         self.action_duration = config.get("ros2_action_duration", 2.0)
         # per-type durations; fall back to the shared action duration
-        self.linear_duration = config.get(
-            "ros2_linear_duration", self.action_duration
-        )
+        self.linear_duration = config.get("ros2_linear_duration", self.action_duration)
         self.angular_duration = config.get(
             "ros2_angular_duration", self.action_duration
         )
         self.command_rate = config.get("ros2_command_rate", 20)
-        self.camera_topics = config.get("ros2_camera_topics", {})
+        self.camera_topics = config.get("ros2_camera_topics", dict())
         self.fresh_frame_timeout = config.get("ros2_fresh_frame_timeout", 5.0)
         self._frame_id = config.get("ros2_frame_id", "base_link")
 
         self._topic_to_cam = {t: c for c, t in self.camera_topics.items()}
-        self._sub_to_cam: dict[int, str] = {}
+        self._sub_to_cam: dict[int, str] = dict()
         self._running = True
         self._connected = threading.Event()
         self._ws = None
 
+        # the websocket client lives on its own asyncio loop and thread
         self._loop = asyncio.new_event_loop()
         self._ws_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._ws_thread.start()
@@ -144,103 +144,8 @@ class DingoROS2Interface:
 
         print("Dingo ROS2 interface initialized", flush=True)
 
-    # ------------------------------------------------------------------
-    # websocket thread
-
-    def _run_loop(self) -> None:
-        asyncio.set_event_loop(self._loop)
-        try:
-            self._loop.run_until_complete(self._ws_main())
-        finally:
-            self._loop.close()
-
-    async def _ws_main(self) -> None:
-        import websockets
-
-        while self._running:
-            try:
-                async with websockets.connect(
-                    self.server_url,
-                    subprotocols=["foxglove.sdk.v1"],
-                    max_size=None,
-                    open_timeout=10,
-                    ping_interval=10,
-                    ping_timeout=10,
-                ) as ws:
-                    self._ws = ws
-                    self._sub_to_cam.clear()
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "op": "advertise",
-                                "channels": [
-                                    {
-                                        "id": _CMD_VEL_CHANNEL_ID,
-                                        "topic": self.cmd_vel_topic,
-                                        "encoding": "cdr",
-                                        "schemaName": "geometry_msgs/msg/TwistStamped",
-                                    }
-                                ],
-                            }
-                        )
-                    )
-                    self._connected.set()
-                    async for msg in ws:
-                        await self._handle_message(ws, msg)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                if self._running:
-                    print(
-                        f"Warning: Foxglove connection lost ({e}); "
-                        "reconnecting...",
-                        flush=True,
-                    )
-            finally:
-                self._connected.clear()
-                self._ws = None
-            if self._running:
-                await asyncio.sleep(1.0)
-
-    async def _handle_message(self, ws: Any, msg: Any) -> None:
-        if isinstance(msg, bytes):
-            if msg and msg[0] == _SERVER_MSG_DATA and len(msg) >= 13:
-                sub_id = struct.unpack_from("<I", msg, 1)[0]
-                cam = self._sub_to_cam.get(sub_id)
-                if cam is not None:
-                    with self._frame_lock:
-                        self._latest_buffers[cam] = msg[13:]
-                        self._frame_times[cam] = time.time()
-            return
-
-        data = json.loads(msg)
-        op = data.get("op")
-        if op == "advertise":
-            subs = []
-            for ch in data.get("channels", []):
-                cam = self._topic_to_cam.get(ch.get("topic"))
-                if cam is not None and cam not in self._sub_to_cam.values():
-                    sub_id = len(self._sub_to_cam) + 1
-                    self._sub_to_cam[sub_id] = cam
-                    subs.append({"id": sub_id, "channelId": ch["id"]})
-                    cprint(
-                        f"[Foxglove] Subscribed to {ch['topic']} as '{cam}'",
-                        color=GRAY,
-                        flush=True,
-                    )
-            if subs:
-                await ws.send(
-                    json.dumps({"op": "subscribe", "subscriptions": subs})
-                )
-        elif op == "status":
-            print(f"[Foxglove] server status: {data}", flush=True)
-
-    # ------------------------------------------------------------------
-    # image decoding (caller thread)
-
     def _decode_frame(self, cam_name: str, payload: bytes) -> np.ndarray | None:
-        import cv2
-
+        # runs on the caller thread, never on the websocket thread
         reader = _CdrReader(payload)
         topic = self.camera_topics[cam_name]
         if "compressed" in topic.lower():
@@ -296,10 +201,40 @@ class DingoROS2Interface:
             frame = np.repeat(frame, 3, axis=2)
         return frame
 
-    # ------------------------------------------------------------------
-    # publishing (caller thread)
+    async def _handle_message(self, ws: Any, msg: bytes | str) -> None:
+        # runs on the websocket thread
+        if isinstance(msg, bytes):
+            if msg and msg[0] == _SERVER_MSG_DATA and len(msg) >= 13:
+                sub_id = struct.unpack_from("<I", msg, 1)[0]
+                cam = self._sub_to_cam.get(sub_id)
+                if cam is not None:
+                    with self._frame_lock:
+                        self._latest_buffers[cam] = msg[13:]
+                        self._frame_times[cam] = time.time()
+            return
+
+        data = json.loads(msg)
+        op = data.get("op")
+        if op == "advertise":
+            subs = list()
+            for ch in data.get("channels", list()):
+                cam = self._topic_to_cam.get(ch.get("topic"))
+                if cam is not None and cam not in self._sub_to_cam.values():
+                    sub_id = len(self._sub_to_cam) + 1
+                    self._sub_to_cam[sub_id] = cam
+                    subs.append({"id": sub_id, "channelId": ch["id"]})
+                    cprint(
+                        f"[Foxglove] Subscribed to {ch['topic']} as '{cam}'",
+                        color=GRAY,
+                        flush=True,
+                    )
+            if subs:
+                await ws.send(json.dumps({"op": "subscribe", "subscriptions": subs}))
+        elif op == "status":
+            print(f"[Foxglove] server status: {data}", flush=True)
 
     def _publish_twist(self, linear_x: float, angular_z: float) -> None:
+        # runs on the caller thread; hands the frame to the websocket loop
         ws = self._ws
         if ws is None:
             raise ConnectionError("Foxglove server not connected")
@@ -311,28 +246,13 @@ class DingoROS2Interface:
         fut = asyncio.run_coroutine_threadsafe(ws.send(frame), self._loop)
         fut.result(timeout=2.0)
 
-    def _wait_for_fresh_frames(self, after: float) -> None:
-        # block until every camera has a frame newer than `after`, bounded
-        # by fresh_frame_timeout; stale cameras keep their last frame
-        if not self.camera_topics:
-            return
-
-        deadline = time.time() + self.fresh_frame_timeout
-        while time.time() < deadline:
-            with self._frame_lock:
-                stale = [
-                    cam
-                    for cam in self.camera_topics
-                    if self._frame_times.get(cam, 0.0) <= after
-                ]
-            if not stale:
-                return
-            time.sleep(0.05)
-        print(
-            f"Warning: timed out waiting for fresh frames from {stale}; "
-            "using last available frames",
-            flush=True,
-        )
+    def _run_loop(self) -> None:
+        # entry point of the websocket thread
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._ws_main())
+        finally:
+            self._loop.close()
 
     def _wait_for_cameras(self) -> None:
         if not self.camera_topics:
@@ -357,6 +277,76 @@ class DingoROS2Interface:
             flush=True,
         )
 
+    def _wait_for_fresh_frames(self, after: float) -> None:
+        # block until every camera has a frame newer than `after`, bounded
+        # by fresh_frame_timeout; stale cameras keep their last frame
+        if not self.camera_topics:
+            return
+
+        deadline = time.time() + self.fresh_frame_timeout
+        while time.time() < deadline:
+            with self._frame_lock:
+                stale = [
+                    cam
+                    for cam in self.camera_topics
+                    if self._frame_times.get(cam, 0.0) <= after
+                ]
+            if not stale:
+                return
+            time.sleep(0.05)
+        print(
+            f"Warning: timed out waiting for fresh frames from {stale}; "
+            "using last available frames",
+            flush=True,
+        )
+
+    async def _ws_main(self) -> None:
+        # runs on the websocket thread; reconnects until close() clears
+        # _running
+        while self._running:
+            try:
+                async with websockets.connect(
+                    self.server_url,
+                    subprotocols=["foxglove.sdk.v1"],
+                    max_size=None,
+                    open_timeout=10,
+                    ping_interval=10,
+                    ping_timeout=10,
+                ) as ws:
+                    self._ws = ws
+                    self._sub_to_cam.clear()
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "op": "advertise",
+                                "channels": [
+                                    {
+                                        "id": _CMD_VEL_CHANNEL_ID,
+                                        "topic": self.cmd_vel_topic,
+                                        "encoding": "cdr",
+                                        "schemaName": "geometry_msgs/msg/TwistStamped",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                    self._connected.set()
+                    async for msg in ws:
+                        await self._handle_message(ws, msg)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                if self._running:
+                    print(
+                        f"Warning: Foxglove connection lost ({e}); reconnecting...",
+                        flush=True,
+                    )
+            finally:
+                self._connected.clear()
+                self._ws = None
+            if self._running:
+                await asyncio.sleep(1.0)
+
     def close(self) -> None:
         print("Closing Dingo ROS2 interface...", flush=True)
 
@@ -370,9 +360,9 @@ class DingoROS2Interface:
         ws = self._ws
         if ws is not None:
             try:
-                asyncio.run_coroutine_threadsafe(
-                    ws.close(), self._loop
-                ).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(ws.close(), self._loop).result(
+                    timeout=5.0
+                )
             except Exception:
                 pass
         self._ws_thread.join(timeout=5.0)
@@ -487,14 +477,14 @@ class DingoROS2Interface:
                 self._decoded_frames[cam] = frame
                 self._decoded_at[cam] = ts
 
-        images = {}
+        images = dict()
         for cam_name, frame in self._decoded_frames.items():
             images[cam_name] = Image.fromarray(frame, "RGB")
 
         # fill in placeholders for any cameras with no frame yet
         for cam_name in self.camera_topics:
             if cam_name not in images:
-                images[cam_name] = Image.new("RGB", (640, 480), (128, 128, 128))
+                images[cam_name] = Image.new("RGB", (640, 480), PLACEHOLDER_GRAY)
                 cprint(
                     f"[Foxglove] No frame from '{cam_name}' yet",
                     color=GRAY,

@@ -20,6 +20,11 @@ MODEL_2X: str = "caidas/swin2SR-classical-sr-x2-64"
 # standard VLM input size as (width, height)
 STANDARD_SIZE: tuple[int, int] = (512, 512)
 
+# stitched image the command line entry point upscales by default
+DEFAULT_INPUT: str = os.path.join(
+    "results", "completed localisation task", "debug_stitched_image.png"
+)
+
 
 def _run_sr_pass(
     image: Image.Image,
@@ -54,12 +59,7 @@ def load_model(
 
 def main(args: dict[str, Any] = dict()) -> None:
     upscaled = upscale_stitched_image(
-        stitched_path=args.get(
-            "input",
-            os.path.join(
-                "results", "completed localisation task", "debug_stitched_image.png"
-            ),
-        ),
+        stitched_path=args.get("input", DEFAULT_INPUT),
         output_dir=args.get("output_dir", "results"),
         device=args.get("device"),
     )
@@ -76,9 +76,7 @@ def parse_args() -> dict[str, Any]:
     parser.add_argument(
         "--input",
         type=str,
-        default=os.path.join(
-            "results", "completed localisation task", "debug_stitched_image.png"
-        ),
+        default=DEFAULT_INPUT,
         help="path to the stitched debug image",
     )
     parser.add_argument(
@@ -114,7 +112,7 @@ def split_stitched_image(
 
     # crop each camera tile from the vertically stacked image
     num_cameras = height // camera_height
-    images = []
+    images = list()
     for i in range(num_cameras):
         top = i * camera_height
         bottom = (i + 1) * camera_height
@@ -154,7 +152,7 @@ def upscale_stitched_image(
     camera_images = split_stitched_image(stitched)
     model_4x, processor_4x = load_model(model_id=MODEL_4X, device=device)
     model_2x, processor_2x = load_model(model_id=MODEL_2X, device=device)
-    upscaled_images = []
+    upscaled_images = list()
     for i, img in enumerate(camera_images):
         upscaled = upscale_image(
             img,
