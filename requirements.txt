@@ -6,7 +6,7 @@ flash_attn==2.6.2
 gymnasium
 hydra-core
 matplotlib
-numpy<2
+numpy>=2
 omegaconf
 openai
 opencv-python
@@ -17,7 +17,7 @@ pymavlink
 pyyaml
 safetensors
 scipy
-torch==2.5.0
+torch>=2.11
 torchvision
 transformers
 websockets

@@ -83,7 +83,7 @@ class IsaacSimInterface:
         import omni.usd
         from isaacsim.core.api import World
         from isaacsim.core.utils.extensions import enable_extension
-        from omni.isaac.core.utils.stage import is_stage_loading
+        from isaacsim.core.utils.stage import is_stage_loading
         from pxr import Sdf, UsdLux
 
         # enable livestream if configured

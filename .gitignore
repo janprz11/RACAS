@@ -272,6 +272,7 @@ temp/ffmpeg_stderr.log
 # the ones that feed the analysis live under results/
 /distance_log_*.csv
 random_stitched_run_*.png
+results/isaac_sim/
 camera_*_upscaled.png
 
 # LaTeX build artefacts
