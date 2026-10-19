@@ -6,11 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
 import json
 from landmark_memory import LandmarkMemory, parse_delta_json
+import logging
 import os
 from parse_robot_description import parse_sdf, format_for_llm
 from PIL import Image, ImageFile
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -64,11 +67,22 @@ class Mindstorm:
             use_history=False,
         )
 
-        # ablation: with use_memory off, no memory is kept at all
-        self.use_memory = self.config.get("use_memory", True)
+        # M5: apply decoding parameters to the main pipeline
+        decoding_config = self.config.get("decoding", {}) or {}
+        self.pipeline.set_decoding_params(decoding_config)
+
+        # M3: split use_memory into independent switches; the legacy flag
+        # acts as an alias that disables all three when False
+        use_memory_alias = self.config.get("use_memory", True)
+        self.use_registry = self.config.get("use_registry", True) and use_memory_alias
+        self.use_action_history = self.config.get("use_action_history", True) and use_memory_alias
+        self.use_previous_reasoning = self.config.get("use_previous_reasoning", True) and use_memory_alias
+        # legacy attribute kept for backward compatibility with callers that
+        # check self.use_memory (e.g. _update_memory, _save_memory)
+        self.use_memory = self.use_registry
 
         # set up the memory curator pipeline if configured
-        if self.use_memory and "memory_curator_prompt_file" in self.config:
+        if self.use_registry and "memory_curator_prompt_file" in self.config:
             with open(self.config["memory_curator_prompt_file"], "r") as infile:
                 self.memory_curator_prompt = infile.read()
             self.memory_pipeline = self.pipeline.clone()
@@ -90,9 +104,13 @@ class Mindstorm:
         )
 
         self.landmark_memory = LandmarkMemory()
+        # M1: monotonic registry version counter; incremented by every
+        # successful apply_delta so the controller log records which
+        # exact version of the registry was used at each step
+        self._registry_version = 0
         loaded_history: list[dict[str, Any]] = list()
         start_step = 0
-        if self.use_memory:
+        if self.use_registry:
             if self.persistent_memory and os.path.exists(self.memory_file):
                 with open(self.memory_file, "r") as infile:
                     stored = json.load(infile)
@@ -157,6 +175,13 @@ class Mindstorm:
         # system prompt so the controller can continue its own plans
         self.last_thinking = "(none yet - this is the first step)"
 
+        # M4: snapshot initial state for logging; deep-copy so later
+        # mutations do not affect the snapshot
+        import copy
+        self._initial_registry = self.landmark_memory.to_dict()
+        self._initial_history = copy.deepcopy(self._action_history)
+        self._initial_reasoning = self.last_thinking
+
         # format and set the initial controller system prompt
         system_prompt = self.controller_system_prompt.format(
             robot_description=self.robot_description,
@@ -213,9 +238,23 @@ class Mindstorm:
         if query is None:
             query = self.default_query
 
-        # join any in-flight memory updates before building the prompt; in
-        # practice they finished while the robot was executing the command
+        # M1: join any in-flight memory updates before building the prompt;
+        # this is the curator barrier --the controller always sees the
+        # registry updated with the previous step's observations
         self._wait_for_memory_updates()
+
+        # M1: snapshot the registry version that will be used in this step
+        registry_version_used = self._registry_version
+
+        # M2: resolve previous reasoning for this step; when disabled, the
+        # placeholder is still passed but with a neutral value so prompts
+        # that contain {previous_reasoning} don't break
+        previous_reasoning = (
+            self.last_thinking if self.use_previous_reasoning
+            else "(previous reasoning disabled)"
+        )
+        # M2: log the injected previous reasoning
+        logger.debug("Step %d: previous_reasoning = %r", self.react_step, previous_reasoning)
 
         # rebuild the system prompt with current memory and context
         updated_system_prompt = self.controller_system_prompt.format(
@@ -224,7 +263,7 @@ class Mindstorm:
             environment_memory=self.environment_memory,
             robot_position=self.robot_position_str,
             react_history=self._history_for_prompt(),
-            previous_reasoning=self.last_thinking,
+            previous_reasoning=previous_reasoning,
             user_query=query,
         )
         self.pipeline.reset(system_prompt=updated_system_prompt, use_history=True)
@@ -245,6 +284,9 @@ class Mindstorm:
                 )
                 continue
             active_monitors.append((name, monitor, sim_image))
+
+        # M8: sort monitors by name for deterministic ordering
+        active_monitors.sort(key=lambda item: item[0])
 
         monitor_responses = list()
         if active_monitors:
@@ -275,17 +317,12 @@ class Mindstorm:
         if thinking_content:
             self.last_thinking = thinking_content
 
-        # extract the command from <result> tags in the response
-        result_match = re.search(r"<result>(.*?)</result>", full_response, re.DOTALL)
-        if not result_match:
-            raise ValueError(
-                "No <result> tags found in the controller response. "
-                f"Response started with: {full_response[:500]!r}"
-            )
-        response = result_match.group(1).strip()
+        # M7: extract and validate the command from <result> tags
+        response, parse_status = self._parse_action(full_response)
+
         if thinking_content:
             cprint(f"Controller reasoning: {thinking_content}", color=YELLOW)
-        cprint(f"Controller response: {response}", color=YELLOW)
+        cprint(f"Controller response: {response} (parse: {parse_status})", color=YELLOW)
 
         # append interaction to history and increment the react step
         current_item = (
@@ -308,6 +345,11 @@ class Mindstorm:
             "monitor_responses": monitor_responses,
             "thinking_content": thinking_content,
             "command": response,
+            "parse_status": parse_status,
+            # M2: the previous reasoning that was injected this step
+            "previous_reasoning": previous_reasoning,
+            # M1: registry version used this step
+            "registry_version": registry_version_used,
             # may lag one step behind while the background update runs
             "environment_memory": self.environment_memory,
         }
@@ -319,6 +361,87 @@ class Mindstorm:
         if think_match:
             return think_match.group(1).strip()
         return ""
+
+    def _parse_action(self, full_response: str) -> tuple[str, str]:
+        """M7: extract and validate the action from the controller response.
+
+        Returns (action, parse_status) where parse_status is one of:
+          "ok"             --valid action found in <result> tags
+          "reask_N"        --succeeded after N re-asks
+          "legacy_fallback"-- fell back to last-token parsing (parse_mode=legacy)
+          "parse_failure"  --no valid action found after all attempts
+        """
+        parse_mode = self.config.get("parse_mode", "strict")
+        max_reasks = self.config.get("parse_max_reasks", 1)
+
+        # load valid action names from tools definition
+        valid_actions = self._get_valid_actions()
+
+        # first attempt: extract from <result> tags
+        result_match = re.search(r"<result>(.*?)</result>", full_response, re.DOTALL)
+        if result_match:
+            candidate = result_match.group(1).strip()
+            if candidate in valid_actions:
+                return candidate, "ok"
+
+        # strict mode: re-ask the controller
+        if parse_mode == "strict":
+            for attempt in range(1, max_reasks + 1):
+                reask_prompt = (
+                    f"Your response did not contain a valid action inside "
+                    f"<result></result> tags. The valid actions are: "
+                    f"{', '.join(sorted(valid_actions))}. "
+                    f"Please respond with exactly one valid action name "
+                    f"inside <result></result> tags."
+                )
+                logger.info(
+                    "Parse re-ask %d/%d: no valid action in response",
+                    attempt, max_reasks,
+                )
+                retry_response = self.pipeline(reask_prompt, max_new_tokens=8192)
+
+                # update thinking if the re-ask produced new reasoning
+                think_content = self._extract_thinking_content(retry_response)
+                if think_content:
+                    self.last_thinking = think_content
+
+                retry_match = re.search(
+                    r"<result>(.*?)</result>", retry_response, re.DOTALL
+                )
+                if retry_match:
+                    candidate = retry_match.group(1).strip()
+                    if candidate in valid_actions:
+                        return candidate, f"reask_{attempt}"
+
+            raise ValueError(
+                f"parse_failure: no valid action after {max_reasks} re-asks. "
+                f"Valid actions: {sorted(valid_actions)}. "
+                f"Last response started with: {full_response[:500]!r}"
+            )
+
+        # legacy mode: fall back to last-token parsing
+        result_match = re.search(r"<result>(.*?)</result>", full_response, re.DOTALL)
+        if result_match:
+            response = result_match.group(1).strip()
+        else:
+            # no <result> tags at all --crash as before
+            raise ValueError(
+                "No <result> tags found in the controller response. "
+                f"Response started with: {full_response[:500]!r}"
+            )
+        return response, "legacy_fallback"
+
+    def _get_valid_actions(self) -> set[str]:
+        """Load valid action names from the tools definition file."""
+        if not hasattr(self, "_valid_actions"):
+            try:
+                tools = json.loads(self.tools_definition)
+                self._valid_actions = {t["name"] for t in tools}
+            except (json.JSONDecodeError, KeyError, TypeError):
+                # tools_definition may be plain text; fall back to
+                # extracting quoted names
+                self._valid_actions = set(re.findall(r'"name"\s*:\s*"([^"]+)"', self.tools_definition))
+        return self._valid_actions
 
     def _generate_robot_description(self, pipeline: Any) -> str:
         sdf_file_path = self.config.get("robot_sdf_file")
@@ -346,10 +469,10 @@ class Mindstorm:
         return pipeline(formatted_prompt, max_new_tokens=2048)
 
     def _history_for_prompt(self) -> str:
-        # the controller only receives the operation log when memory is
-        # enabled; the history is still tracked internally either way so
-        # the run logs (action_history.txt, run.jsonl) stay complete
-        if not self.use_memory:
+        # M3: the controller only receives the operation log when
+        # use_action_history is on; the history is still tracked
+        # internally either way so the run logs stay complete
+        if not self.use_action_history:
             return "History disabled."
         return self._render_react_history()
 
@@ -384,6 +507,7 @@ class Mindstorm:
                 )
                 return
             self.landmark_memory.apply_delta(delta, step)
+            self._registry_version += 1
             self.environment_memory = self.landmark_memory.render(step)
             self._save_memory()
             cprint("================================================", color=MAGENTA)
@@ -401,7 +525,7 @@ class Mindstorm:
     def _save_memory(self) -> None:
         # atomic write (temp file + rename) so a crash mid-write can never
         # leave a truncated memory file
-        if not self.persistent_memory or not self.use_memory:
+        if not self.persistent_memory or not self.use_registry:
             return
         dirname = os.path.dirname(self.memory_file)
         if dirname:
@@ -418,7 +542,7 @@ class Mindstorm:
     def _update_memory(self, current_item: str) -> None:
         # queue the update on the background worker; the result is only
         # needed once the next step's system prompt is built
-        if not self.use_memory or not hasattr(self, "memory_curator_prompt"):
+        if not self.use_registry or not hasattr(self, "memory_curator_prompt"):
             return
         self._pending_memory_futures.append(
             self._memory_executor.submit(
@@ -448,7 +572,7 @@ class Mindstorm:
 
     def update_memory_with_event(self, event_info: dict[str, Any]) -> None:
         if (
-            not self.use_memory
+            not self.use_registry
             or not self.config.get("enable_memory_updates", True)
             or not hasattr(self, "memory_curator_prompt")
         ):

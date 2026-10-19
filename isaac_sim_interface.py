@@ -149,7 +149,74 @@ class IsaacSimInterface:
         for _ in range(steps):
             self.step()
         self._set_variable(var, False)
+
+        # M6: settle check -- wait until the robot is at rest before
+        # returning control so the next image capture is clean
+        settle_cfg = self.config.get("settle", {}) or {}
+        if settle_cfg.get("enabled", False):
+            self._wait_for_settle(settle_cfg)
+
         return label
+
+    def _wait_for_settle(self, settle_cfg: dict[str, Any]) -> None:
+        """M6: step the sim until linear and angular velocities are below
+        configured thresholds, or until max_frames is reached."""
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        linear_thresh = settle_cfg.get("linear_threshold", 0.01)
+        angular_thresh = settle_cfg.get("angular_threshold", 0.01)
+        max_frames = settle_cfg.get("max_frames", 120)
+        log_vel = settle_cfg.get("log_velocities", True)
+
+        if not self.robot_body_path:
+            return
+
+        robot_prim = self.stage.GetPrimAtPath(self.robot_body_path)
+        if not robot_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            return
+
+        settled = False
+        for frame in range(max_frames):
+            self.step()
+
+            # read velocities from the rigid body
+            lin_vel_attr = robot_prim.GetAttribute("physics:velocity")
+            ang_vel_attr = robot_prim.GetAttribute("physics:angularVelocity")
+
+            lin_vel = lin_vel_attr.Get() if lin_vel_attr else None
+            ang_vel = ang_vel_attr.Get() if ang_vel_attr else None
+
+            if lin_vel is not None and ang_vel is not None:
+                lin_speed = float(sum(v * v for v in lin_vel) ** 0.5)
+                ang_speed = float(sum(v * v for v in ang_vel) ** 0.5)
+
+                if log_vel:
+                    cprint(
+                        f"[SETTLE] frame {frame}: "
+                        f"lin={lin_speed:.4f} m/s, ang={ang_speed:.4f} rad/s",
+                        color=GRAY,
+                        flush=True,
+                    )
+
+                if lin_speed < linear_thresh and ang_speed < angular_thresh:
+                    settled = True
+                    break
+            else:
+                # velocity attributes not available; just step
+                if log_vel:
+                    cprint(
+                        f"[SETTLE] frame {frame}: velocity attrs not available",
+                        color=GRAY,
+                        flush=True,
+                    )
+
+        self._last_settle_status = "settled" if settled else "timeout"
+        if not settled:
+            cprint(
+                f"[SETTLE] did not settle within {max_frames} frames",
+                color=BLUE,
+                flush=True,
+            )
 
     def _set_variable(self, var: Any, state: bool) -> None:
         if var is not None:

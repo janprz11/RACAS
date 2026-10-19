@@ -78,6 +78,14 @@ class AbstractLargeModel(abc.ABC):
     ) -> None:
         pass
 
+    def set_decoding_params(self, params: dict[str, Any] | None) -> None:
+        """M5: store explicit decoding parameters (temperature, top_p, seed).
+
+        Called after construction by the code that owns the config.  A
+        value of None for any key means "use the provider/library default".
+        """
+        self._decoding_params = dict(params) if params else dict()
+
     @property
     @abc.abstractmethod
     def MODEL_ID(self) -> str:
@@ -197,6 +205,10 @@ class AbstractLocalLLM(AbstractLLM):
         else:
             assert not hasattr(rv, "history")
             rv._history = deepcopy(self._history)
+
+        # M5: propagate decoding parameters to clones
+        if hasattr(self, "_decoding_params"):
+            rv._decoding_params = dict(self._decoding_params)
 
         return rv
 
@@ -325,6 +337,10 @@ class AbstractLocalVLM(AbstractVLM):
             assert not hasattr(rv, "history")
             rv._history = deepcopy(self._history)
 
+        # M5: propagate decoding parameters to clones
+        if hasattr(self, "_decoding_params"):
+            rv._decoding_params = dict(self._decoding_params)
+
         return rv
 
     def reset(self, system_prompt: str | None, use_history: bool) -> None:
@@ -414,6 +430,10 @@ class AbstractRemoteLLM(AbstractLLM):
         else:
             assert not hasattr(rv, "history")
             rv._history = deepcopy(self._history)
+
+        # M5: propagate decoding parameters to clones
+        if hasattr(self, "_decoding_params"):
+            rv._decoding_params = dict(self._decoding_params)
 
         return rv
 
@@ -510,6 +530,10 @@ class AbstractRemoteVLM(AbstractVLM):
             assert not hasattr(rv, "history")
             rv._history = deepcopy(self._history)
 
+        # M5: propagate decoding parameters to clones
+        if hasattr(self, "_decoding_params"):
+            rv._decoding_params = dict(self._decoding_params)
+
         return rv
 
     def reset(self, system_prompt: str | None, use_history: bool) -> None:
@@ -587,12 +611,22 @@ class AbstractChatGPT(AbstractRemoteVLM):
                     {"role": "assistant", "content": message["content"][0]["text"]}
                 )
 
-        # send formatted messages to the OpenAI completions endpoint
-        response = self._client.chat.completions.create(
+        # M5: build the API kwargs, injecting explicit decoding parameters
+        api_kwargs: dict[str, Any] = dict(
             model=self.MODEL_ID.split("/")[1],
             messages=messages,
             max_completion_tokens=max_new_tokens,
         )
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            api_kwargs["temperature"] = decoding["temperature"]
+        if decoding.get("top_p") is not None:
+            api_kwargs["top_p"] = decoding["top_p"]
+        if decoding.get("seed") is not None:
+            api_kwargs["seed"] = decoding["seed"]
+
+        # send formatted messages to the OpenAI completions endpoint
+        response = self._client.chat.completions.create(**api_kwargs)
         content = response.choices[0].message.content
         if content is None:
             raise RuntimeError(
@@ -616,7 +650,14 @@ class AbstractLlamaLLM(AbstractLocalLLM):
     def _send_payload(
         self, payload: list[dict[str, Any]], max_new_tokens: int = 256
     ) -> str:
-        outputs = self._pipeline(payload, max_new_tokens=max_new_tokens)
+        # M5: pass explicit decoding parameters to the pipeline
+        gen_kwargs: dict[str, Any] = dict(max_new_tokens=max_new_tokens)
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            gen_kwargs["temperature"] = decoding["temperature"]
+        if decoding.get("top_p") is not None:
+            gen_kwargs["top_p"] = decoding["top_p"]
+        outputs = self._pipeline(payload, **gen_kwargs)
         return outputs[0]["generated_text"][-1]["content"]
 
 
@@ -653,8 +694,19 @@ class AbstractLlamaVLM(AbstractLocalVLM):
             return_tensors="pt",
         ).to(self._device)
 
+        # M5: pass explicit decoding parameters to model.generate
+        gen_kwargs: dict[str, Any] = dict(max_new_tokens=max_new_tokens)
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            gen_kwargs["temperature"] = decoding["temperature"]
+            if decoding["temperature"] > 0:
+                gen_kwargs["do_sample"] = True
+        if decoding.get("top_p") is not None:
+            gen_kwargs["top_p"] = decoding["top_p"]
+            gen_kwargs["do_sample"] = True
+
         # generate the output and return it
-        output = self._model.generate(**inputs, max_new_tokens=max_new_tokens)
+        output = self._model.generate(**inputs, **gen_kwargs)
         response = self._processor.decode(output[0])
         return response.split("<|end_header_id|>")[-1].removesuffix("<|eot_id|>")
 

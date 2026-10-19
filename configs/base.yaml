@@ -9,12 +9,37 @@ save_step_counts: True                           # toggles saving the steps per 
 save_logs: True                                  # toggles saving run logs (JSONL, CSV, images)
 debug: True                                       # toggles per-step debug image saves and prints
 use_memory: False                                  # ablation: set False to keep no environment memory at all
+                                                   # when False, acts as alias disabling use_registry, use_action_history, and use_previous_reasoning
+use_registry: True                                 # M3: enable the landmark registry in the controller prompt
+use_action_history: True                           # M3: enable the action history in the controller prompt
+use_previous_reasoning: True                       # M2/M3: inject previous step's <think> reasoning into the next prompt
 persistent_memory: False                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
 clear_action_history: False                       # discard the persisted action history at startup (landmarks are kept); one-shot: run once with clear_action_history=true
 log_level: "INFO"                                 # how verbose the logging should be
 log_suffix: ""                                    # appended to the run log dir name (logs/<timestamp><suffix>) and the distance log (distance_log<suffix>.csv)
 api_retry_attempts: 5                             # per-step retries when the model API returns a transient error (5xx, timeout, rate limit)
 api_retry_delay: 60                               # seconds to wait between those retries
+
+# === decoding parameters (M5) ===
+# These reproduce the original provider-default behaviour.  Study configs
+# should set them explicitly.  Per-role overrides use decoding_controller,
+# decoding_monitor, decoding_curator keys with the same sub-keys.
+decoding:
+    temperature: ~                                 # null = provider default (OpenAI: 1.0)
+    top_p: ~                                       # null = provider default (OpenAI: 1.0)
+    seed: ~                                        # null = non-deterministic
+
+# === parsing (M7) ===
+parse_mode: "strict"                               # "strict" = exact action name inside <result>; "legacy" = last-token fallback
+parse_max_reasks: 1                                # bounded re-asks on parse failure before terminating the episode
+
+# === settle check (M6) ===
+settle:
+    enabled: False                                 # enable settle check after actions (Isaac Sim only)
+    linear_threshold: 0.01                         # m/s
+    angular_threshold: 0.01                        # rad/s
+    max_frames: 120                                # max frames to wait for settle
+    log_velocities: True                           # log velocities every step
 
 # === prompt file defaults ===
 

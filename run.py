@@ -73,6 +73,11 @@ def call_with_api_retry(fn: Callable[[], Any], attempts: int, delay: float) -> A
         except _TRANSIENT_API_ERRORS as e:
             if attempt >= attempts:
                 raise
+            # M8: log every API retry for determinism audit
+            logging.getLogger(__name__).warning(
+                "API retry %d/%d: %s: %s",
+                attempt, attempts, type(e).__name__, str(e)[:200],
+            )
             cprint(
                 f"Model API call failed ({type(e).__name__}: {str(e)[:200]}); "
                 f"retrying step in {delay:.0f}s (attempt {attempt}/{attempts})",
@@ -303,17 +308,46 @@ class Brain:
 
                 # retrying a whole step is safe: nothing is recorded until
                 # the controller has produced its final command
-                response = call_with_api_retry(
-                    mindstorm,
-                    attempts=self.config.get("api_retry_attempts", 5),
-                    delay=self.config.get("api_retry_delay", 60),
-                )
-                tokens = response.split()
-                if not tokens:
-                    raise ValueError(
-                        f"Controller returned an empty command: {response!r}"
+                try:
+                    response = call_with_api_retry(
+                        mindstorm,
+                        attempts=self.config.get("api_retry_attempts", 5),
+                        delay=self.config.get("api_retry_delay", 60),
                     )
-                command = tokens[-1]
+                except ValueError as e:
+                    # M7: parse_failure from strict mode -- terminate the
+                    # episode instead of crashing the whole run
+                    if "parse_failure" in str(e):
+                        cprint(
+                            f"[PARSE] Episode terminated: {e}",
+                            color=YELLOW,
+                            flush=True,
+                        )
+                        self.interface.task_completed = True
+                        self.interface.completion_reason = "parse_failure"
+                        break
+                    raise
+
+                # M7: in strict mode the action is already validated;
+                # in legacy mode fall back to last-token extraction
+                parse_status = getattr(mindstorm, "last_interaction", {}).get(
+                    "parse_status", "ok"
+                )
+                if parse_status in ("ok", "legacy_fallback") or parse_status.startswith("reask_"):
+                    command = response
+                else:
+                    command = response
+
+                # legacy fallback: if parse_mode is legacy, the response
+                # may contain extra text so extract last token
+                if self.config.get("parse_mode", "strict") == "legacy":
+                    tokens = response.split()
+                    if not tokens:
+                        raise ValueError(
+                            f"Controller returned an empty command: {response!r}"
+                        )
+                    command = tokens[-1]
+
                 result = self.interface.execute_command(command)
                 mindstorm.record_action_result(result)
 
@@ -405,6 +439,20 @@ class Brain:
             outcome = "interrupted"
         else:
             outcome = "timeout"
+
+        # M4: log initial state for episode independence verification
+        if save_logs:
+            initial_state = {
+                "type": "initial_state",
+                "M_0": mindstorm.landmark_memory.to_dict() if hasattr(mindstorm, '_initial_registry') else {},
+                "H_0": mindstorm._initial_history if hasattr(mindstorm, '_initial_history') else [],
+                "R_0": mindstorm._initial_reasoning if hasattr(mindstorm, '_initial_reasoning') else "",
+            }
+            # prepend to the JSONL log (write a separate file since JSONL
+            # is append-only and we want this at the top)
+            initial_state_path = os.path.join(run_log_dir, "initial_state.json")
+            with open(initial_state_path, "w") as f:
+                json.dump(initial_state, f, indent=2)
 
         # per-case results directory (override with 'result_dir' in config)
         result_dir = self.config.get(
