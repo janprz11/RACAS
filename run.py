@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from color_print import cprint, BLUE, GRAY, YELLOW
+from config_utils import save_run_metadata, validate_config
 import csv
 from datetime import datetime
 import hydra
@@ -191,6 +192,10 @@ class Brain:
         os.makedirs(run_log_dir, exist_ok=True)
         jsonl_path = os.path.join(run_log_dir, "run.jsonl")
         cprint(f"JSONL run log: {jsonl_path}", color=GRAY, flush=True)
+
+        # R1: save resolved config, git info, prompt hashes, library versions
+        save_run_metadata(run_log_dir, self.config)
+
         return run_log_dir, jsonl_path
 
     def _flush_memory(self, mindstorm: Mindstorm) -> None:
@@ -671,6 +676,13 @@ def main(config: DictConfig) -> None:
 
     warnings.filterwarnings("ignore", category=DeprecationWarning)
     warnings.filterwarnings("ignore", category=UserWarning)
+
+    # R1: validate config early; warnings only by default, strict mode
+    # can be enabled for study runs via validate_strict=true
+    issues = validate_config(config, strict=config.get("validate_strict", False))
+    if issues:
+        for issue in issues:
+            logging.warning("Config: %s", issue)
 
     if config["log_level"] == "DEBUG":
         logging.root.setLevel(logging.DEBUG)

@@ -1,6 +1,10 @@
 # === algorithm defaults ===
 algorithm: "mindstorm"                            # algorithm to use; "mindstorm" or "mindstorm_random"
-model: "ChatGPT56Sol"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8"]
+model: "ChatGPT56Sol"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8", "MockLLM", "MockVLM", "local/<name>"]
+# R2: per-role model overrides (null = use 'model' for all roles)
+model_controller: ~                               # controller model override
+model_monitor: ~                                  # monitor model override
+model_curator: ~                                  # curator model override
 runtime: 120                                      # time to run for in minutes
 sleep: 1                                          # time to sleep for between actions
 num_episodes: 100                                 # number of episodes to run
@@ -28,6 +32,17 @@ decoding:
     temperature: ~                                 # null = provider default (OpenAI: 1.0)
     top_p: ~                                       # null = provider default (OpenAI: 1.0)
     seed: ~                                        # null = non-deterministic
+
+# R2: per-role decoding overrides (null = use global 'decoding')
+decoding_controller: ~
+decoding_monitor: ~
+decoding_curator: ~
+
+# R2: OpenAI-compatible local server settings (for vLLM/SGLang)
+# Used when model name starts with "local/", e.g. model: "local/Qwen/Qwen3-27B"
+local_server:
+    base_url: ~                                    # e.g. "http://localhost:8000/v1"
+    api_key: "EMPTY"
 
 # === parsing (M7) ===
 parse_mode: "strict"                               # "strict" = exact action name inside <result>; "legacy" = last-token fallback

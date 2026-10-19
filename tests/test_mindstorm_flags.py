@@ -37,7 +37,7 @@ def _sim_prompt_path(name: str) -> str:
 def _make_config(**overrides) -> dict:
     """Minimal config that lets Mindstorm.__init__ succeed."""
     cfg = {
-        "model": "ChatGPT56Sol",
+        "model": "MockVLM",
         "interface": "isaac_sim",
         "n_monitor_runs": 1,
         "use_memory": True,
@@ -77,41 +77,27 @@ def _make_config(**overrides) -> dict:
     return cfg
 
 
-class _MockPipeline:
-    """Mimics a backbone pipeline that returns scripted responses."""
+def _make_mock_vlm_class(responses=None):
+    """Create a MockVLM subclass pre-loaded with custom responses."""
+    from backbone import MockVLM
 
-    def __init__(self, responses=None):
-        self._responses = list(responses or [])
-        self._call_count = 0
-        self._decoding_params = {}
+    class _ConfiguredMockVLM(MockVLM):
+        def __init__(self, **kwargs):
+            if responses is not None:
+                kwargs["responses"] = responses
+            super().__init__(**kwargs)
 
-    def __call__(self, prompt, image=None, max_new_tokens=256):
-        if self._call_count < len(self._responses):
-            resp = self._responses[self._call_count]
-        else:
-            resp = "<think>ok</think>\n<result>move_forward</result>"
-        self._call_count += 1
-        return resp
-
-    def clone(self):
-        c = _MockPipeline(self._responses)
-        c._decoding_params = dict(self._decoding_params)
-        return c
-
-    def reset(self, system_prompt=None, use_history=True):
-        pass
-
-    def set_decoding_params(self, params):
-        self._decoding_params = dict(params) if params else {}
+    return _ConfiguredMockVLM
 
 
 def _make_mindstorm(config_overrides=None, responses=None):
-    """Build a Mindstorm with a mock pipeline, bypassing real model loading."""
-    cfg = _make_config(**(config_overrides or {}))
+    """Build a Mindstorm with MockVLM, no real model loading needed."""
+    overrides = dict(config_overrides or {})
+    overrides.setdefault("model", "MockVLM")
+    cfg = _make_config(**overrides)
 
-    mock_pipeline = _MockPipeline(responses)
-
-    with patch("mindstorm.ChatGPT56Sol", return_value=mock_pipeline):
+    mock_cls = _make_mock_vlm_class(responses)
+    with patch("mindstorm.MockVLM", mock_cls):
         from mindstorm import Mindstorm
         ms = Mindstorm(cfg)
 

@@ -1,18 +1,54 @@
 # -*- coding: ascii -*-
+from __future__ import annotations
 
 import abc
 import base64
 from copy import copy, deepcopy
 from io import BytesIO
 import logging
-import openai
 import os
-from PIL import Image
 import threading
-import torch
-import transformers
 from typing import Any
 import weakref
+
+# Heavy dependencies are imported lazily so that lightweight backends
+# (MockLLM, MockVLM) can be used without GPU libraries installed.
+openai = None  # type: Any  # loaded by _ensure_openai()
+torch = None  # type: Any   # loaded by _ensure_torch()
+transformers = None  # type: Any  # loaded by _ensure_transformers()
+Image = None  # type: Any   # loaded by _ensure_pil()
+
+
+def _ensure_openai() -> Any:
+    global openai
+    if openai is None:
+        import openai as _openai
+        openai = _openai
+    return openai
+
+
+def _ensure_torch() -> Any:
+    global torch
+    if torch is None:
+        import torch as _torch
+        torch = _torch
+    return torch
+
+
+def _ensure_transformers() -> Any:
+    global transformers
+    if transformers is None:
+        import transformers as _transformers
+        transformers = _transformers
+    return transformers
+
+
+def _ensure_pil() -> Any:
+    global Image
+    if Image is None:
+        from PIL import Image as _Image
+        Image = _Image
+    return Image
 
 __all__ = [
     "Llama1B",
@@ -23,6 +59,9 @@ __all__ = [
     "ChatGPT41Mini",
     "ChatGPT55",
     "ChatGPT56Sol",
+    "MockLLM",
+    "MockVLM",
+    "OpenAICompatibleVLM",
 ]
 
 _pipeline_locks: dict[int, threading.Lock] = dict()
@@ -128,6 +167,8 @@ class AbstractLocalLLM(AbstractLLM):
         device: Any = None,
         pipeline: transformers.Pipeline | None = None,
     ) -> None:
+        _ensure_torch()
+        _ensure_transformers()
         # select the device
         if device is None and pipeline is not None:
             self._device = pipeline.device
@@ -240,6 +281,8 @@ class AbstractLocalVLM(AbstractVLM):
         model: Any = None,
         processor: Any = None,
     ) -> None:
+        _ensure_torch()
+        _ensure_transformers()
         # select the device
         if device is None and model is not None:
             self._device = model.device
@@ -373,6 +416,7 @@ class AbstractRemoteLLM(AbstractLLM):
         use_history: bool = True,
         client: Any = None,
     ) -> None:
+        _ensure_openai()
         # set up API client and register lock and reference counter
         if client is not None:
             self._client = client
@@ -462,6 +506,8 @@ class AbstractRemoteVLM(AbstractVLM):
         use_history: bool = True,
         client: Any = None,
     ) -> None:
+        _ensure_openai()
+        _ensure_pil()
         if client is not None:
             self._client = client
         else:
@@ -774,3 +820,246 @@ class Llama11B_FP8(AbstractLlamaVLM):
     @property
     def MODEL_ID(self) -> str:
         return "RedHatAI/Llama-3.2-11B-Vision-Instruct-FP8-dynamic"
+
+
+# ---------------------------------------------------------------------------
+# R2: Mock backend -- scripted or cycling responses for tests
+# ---------------------------------------------------------------------------
+
+
+class MockLLM(AbstractLLM):
+    """Mock LLM that returns scripted responses, cycling through them.
+
+    Usage::
+
+        pipeline = MockLLM(responses=["hello", "world"])
+        pipeline("any prompt")   # -> "hello"
+        pipeline("any prompt")   # -> "world"
+        pipeline("any prompt")   # -> "hello"  (cycles)
+    """
+
+    def __init__(
+        self,
+        system_prompt: str | None = None,
+        use_history: bool = True,
+        responses: list[str] | None = None,
+    ) -> None:
+        self._responses = list(responses or [
+            "<think>ok</think>\n<result>move_forward</result>"
+        ])
+        self._call_count = 0
+        self._system_prompt = system_prompt
+        self._use_history = use_history
+        self._decoding_params: dict[str, Any] = {}
+        self._last_prompt: str | None = None
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "mock/MockLLM"
+
+    def __call__(self, prompt: str, max_new_tokens: int = 256) -> str:
+        self._last_prompt = prompt
+        resp = self._responses[self._call_count % len(self._responses)]
+        self._call_count += 1
+        return resp
+
+    def clone(self) -> "MockLLM":
+        rv = MockLLM(
+            system_prompt=self._system_prompt,
+            use_history=self._use_history,
+            responses=list(self._responses),
+        )
+        rv._decoding_params = dict(self._decoding_params)
+        return rv
+
+    def reset(self, system_prompt: str | None = None, use_history: bool = True) -> None:
+        self._system_prompt = system_prompt
+        self._use_history = use_history
+
+
+class MockVLM(AbstractVLM):
+    """Mock VLM that returns scripted responses, accepting an optional image."""
+
+    def __init__(
+        self,
+        system_prompt: str | None = None,
+        use_history: bool = True,
+        responses: list[str] | None = None,
+    ) -> None:
+        self._responses = list(responses or [
+            "I see a corridor with objects ahead."
+        ])
+        self._call_count = 0
+        self._system_prompt = system_prompt
+        self._use_history = use_history
+        self._decoding_params: dict[str, Any] = {}
+        self._last_prompt: str | None = None
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "mock/MockVLM"
+
+    def __call__(
+        self,
+        prompt: str,
+        image: Image.Image | None = None,
+        max_new_tokens: int = 256,
+    ) -> str:
+        self._last_prompt = prompt
+        resp = self._responses[self._call_count % len(self._responses)]
+        self._call_count += 1
+        return resp
+
+    def clone(self) -> "MockVLM":
+        rv = MockVLM(
+            system_prompt=self._system_prompt,
+            use_history=self._use_history,
+            responses=list(self._responses),
+        )
+        rv._decoding_params = dict(self._decoding_params)
+        return rv
+
+    def reset(self, system_prompt: str | None = None, use_history: bool = True) -> None:
+        self._system_prompt = system_prompt
+        self._use_history = use_history
+
+
+# ---------------------------------------------------------------------------
+# R2: OpenAI-compatible local server backend (vLLM / SGLang)
+# ---------------------------------------------------------------------------
+
+
+class OpenAICompatibleVLM(AbstractRemoteVLM):
+    """Connects to a local vLLM or SGLang server via the OpenAI API protocol.
+
+    Unlike the ChatGPT classes, the model name and base URL are set from
+    config rather than hardcoded.  Set ``local_server.base_url`` and
+    ``local_server.model`` in the experiment config.
+
+    Usage::
+
+        pipeline = OpenAICompatibleVLM(
+            base_url="http://localhost:8000/v1",
+            model_name="Qwen/Qwen3-27B",
+        )
+    """
+
+    def __init__(
+        self,
+        system_prompt: str | None = None,
+        use_history: bool = True,
+        client: Any = None,
+        base_url: str = "http://localhost:8000/v1",
+        model_name: str = "default",
+        api_key: str = "EMPTY",
+    ) -> None:
+        self._base_url = base_url
+        self._model_name = model_name
+        self._api_key = api_key
+        super().__init__(
+            system_prompt=system_prompt,
+            use_history=use_history,
+            client=client,
+        )
+
+    @property
+    def MODEL_ID(self) -> str:
+        return self._model_name
+
+    def _make_client(self) -> openai.OpenAI:
+        return openai.OpenAI(
+            base_url=self._base_url,
+            api_key=self._api_key,
+            timeout=300.0,
+            max_retries=3,
+        )
+
+    def _send_payload(
+        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
+    ) -> str:
+        # reformat payload to standard OpenAI messages format
+        messages = list()
+        for message in payload:
+            if message["role"] == "system":
+                # system messages may be stored as plain str or list
+                content = message["content"]
+                if isinstance(content, list):
+                    content = content[0]["text"]
+                messages.append({"role": "system", "content": content})
+            elif message["role"] == "user":
+                content = list()
+                for item in message["content"]:
+                    if item["type"] == "text":
+                        content.append({"type": "text", "text": item["text"]})
+                    elif item["type"] == "image":
+                        try:
+                            buffered = BytesIO()
+                            item["image"].save(buffered, format="PNG")
+                            encoded_image = base64.b64encode(
+                                buffered.getvalue()
+                            ).decode("utf-8")
+                            content.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/png;base64,{encoded_image}"
+                                    },
+                                }
+                            )
+                        except OSError as e:
+                            logging.warning(
+                                f"Failed to process image: {e}. Skipping image."
+                            )
+                            content.append(
+                                {
+                                    "type": "text",
+                                    "text": "[Image processing failed]",
+                                }
+                            )
+                messages.append({"role": "user", "content": content})
+            elif message["role"] == "assistant":
+                content = message["content"]
+                if isinstance(content, list):
+                    content = content[0]["text"]
+                messages.append({"role": "assistant", "content": content})
+
+        api_kwargs: dict[str, Any] = dict(
+            model=self._model_name,
+            messages=messages,
+            max_completion_tokens=max_new_tokens,
+        )
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            api_kwargs["temperature"] = decoding["temperature"]
+        if decoding.get("top_p") is not None:
+            api_kwargs["top_p"] = decoding["top_p"]
+        if decoding.get("seed") is not None:
+            api_kwargs["seed"] = decoding["seed"]
+
+        response = self._client.chat.completions.create(**api_kwargs)
+        content = response.choices[0].message.content
+        if content is None:
+            raise RuntimeError(
+                "Server returned no content "
+                f"(finish_reason={response.choices[0].finish_reason})"
+            )
+        return content
+
+    def clone(self) -> "OpenAICompatibleVLM":
+        rv = OpenAICompatibleVLM(
+            system_prompt=self._system_prompt,
+            use_history=self._use_history,
+            client=self._client,
+            base_url=self._base_url,
+            model_name=self._model_name,
+            api_key=self._api_key,
+        )
+        if hasattr(self, "history"):
+            assert not hasattr(rv, "_history")
+            rv.history = deepcopy(self.history)
+        else:
+            assert not hasattr(rv, "history")
+            rv._history = deepcopy(self._history)
+        if hasattr(self, "_decoding_params"):
+            rv._decoding_params = dict(self._decoding_params)
+        return rv

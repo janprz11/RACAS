@@ -464,6 +464,94 @@ class IsaacSimInterface:
 
         return images
 
+    def get_ground_truth(self) -> dict[str, Any]:
+        """R6: read robot, target and landmark poses from the simulation.
+
+        Returns a dict with keys: robot_pose, robot_velocity, target_pose,
+        landmark_poses, distance_to_target.  Values are plain Python dicts
+        suitable for JSON serialisation.
+        """
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        gt: dict[str, Any] = {}
+        xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+
+        # robot pose and velocity
+        if self.robot_body_path:
+            robot_prim = self.stage.GetPrimAtPath(self.robot_body_path)
+            xform = xform_cache.GetLocalToWorldTransform(robot_prim)
+            pos = xform.ExtractTranslation()
+            rot = xform.ExtractRotationQuat()
+            gt["robot_pose"] = {
+                "position": {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])},
+                "orientation_quat": {
+                    "w": float(rot.GetReal()),
+                    "x": float(rot.GetImaginary()[0]),
+                    "y": float(rot.GetImaginary()[1]),
+                    "z": float(rot.GetImaginary()[2]),
+                },
+            }
+
+            # velocity from rigid body API
+            lin_attr = robot_prim.GetAttribute("physics:velocity")
+            ang_attr = robot_prim.GetAttribute("physics:angularVelocity")
+            lin_vel = lin_attr.Get() if lin_attr else None
+            ang_vel = ang_attr.Get() if ang_attr else None
+            gt["robot_velocity"] = {
+                "linear": (
+                    {"x": float(lin_vel[0]), "y": float(lin_vel[1]), "z": float(lin_vel[2])}
+                    if lin_vel is not None else None
+                ),
+                "angular": (
+                    {"x": float(ang_vel[0]), "y": float(ang_vel[1]), "z": float(ang_vel[2])}
+                    if ang_vel is not None else None
+                ),
+            }
+        else:
+            gt["robot_pose"] = None
+            gt["robot_velocity"] = None
+
+        # target pose
+        if self.target_prim_path:
+            target_prim = self.stage.GetPrimAtPath(self.target_prim_path)
+            xform = xform_cache.GetLocalToWorldTransform(target_prim)
+            pos = xform.ExtractTranslation()
+            rot = xform.ExtractRotationQuat()
+            gt["target_pose"] = {
+                "position": {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])},
+                "orientation_quat": {
+                    "w": float(rot.GetReal()),
+                    "x": float(rot.GetImaginary()[0]),
+                    "y": float(rot.GetImaginary()[1]),
+                    "z": float(rot.GetImaginary()[2]),
+                },
+            }
+        else:
+            gt["target_pose"] = None
+
+        # landmark poses from the scene config
+        # If landmark_prims is configured, read their poses. Otherwise this
+        # stays empty and a mapping must be provided via config.
+        landmark_names = self.config.get("sim_landmark_prims", {})
+        gt["landmark_poses"] = {}
+        for label, prim_path in landmark_names.items():
+            prim = self.stage.GetPrimAtPath(prim_path)
+            if prim.IsValid():
+                xform = xform_cache.GetLocalToWorldTransform(prim)
+                pos = xform.ExtractTranslation()
+                gt["landmark_poses"][label] = {
+                    "position": {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])},
+                    "prim_path": prim_path,
+                }
+
+        # distance
+        gt["distance_to_target"] = self.get_distance_to_target()
+
+        # settle status from last action
+        gt["settle_status"] = getattr(self, "_last_settle_status", None)
+
+        return gt
+
     def get_distance_to_target(self) -> float | None:
         if not self.proximity_enabled:
             return None

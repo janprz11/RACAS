@@ -18,6 +18,12 @@ sim_robot_prim_name: "dingo"
 sim_target_prim_name: "SM_FireExtinguisher_02"
 sim_proximity_threshold: 1                        # distance in meters to trigger stop
 
+# R6: ground-truth landmark mapping -- maps human labels to USD prim paths.
+# Used by get_ground_truth() to log landmark poses each step.
+# Fill in from the scene file; empty by default.
+sim_landmark_prims: {}
+#   fire_extinguisher: "/World/SM_FireExtinguisher_02"
+
 max_instructions: 100
 robot_file: "dingo_description"
 

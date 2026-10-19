@@ -1,6 +1,15 @@
 # -*- coding: ascii -*-
 
-from backbone import ChatGPT41, ChatGPT55, ChatGPT56Sol, Llama11B, Llama11B_FP8
+from backbone import (
+    ChatGPT41,
+    ChatGPT55,
+    ChatGPT56Sol,
+    Llama11B,
+    Llama11B_FP8,
+    MockLLM,
+    MockVLM,
+    OpenAICompatibleVLM,
+)
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
 from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
@@ -47,29 +56,17 @@ class Mindstorm:
         with open(self.config["object_detection_event_file"], "r") as infile:
             self.object_detection_event_template = infile.read()
 
-        # select the model class based on config
-        available_models = {
-            "ChatGPT": ChatGPT41,
-            "ChatGPT55": ChatGPT55,
-            "ChatGPT56Sol": ChatGPT56Sol,
-            "Llama11B": Llama11B,
-            "Llama11B_FP8": Llama11B_FP8,
-        }
-        try:
-            model = available_models[config["model"]]
-        except KeyError:
-            raise ValueError(
-                f"Unknown model: {config['model']}. "
-                f"Options: {sorted(available_models)}"
-            )
+        # R2: per-role model selection; fall back to the global "model" key
+        controller_model_name = config.get("model_controller") or config["model"]
+        monitor_model_name = config.get("model_monitor") or config["model"]
+        curator_model_name = config.get("model_curator") or config["model"]
 
-        self.pipeline = model(
-            use_history=False,
-        )
+        self.pipeline = self._make_pipeline(controller_model_name, config)
 
-        # M5: apply decoding parameters to the main pipeline
-        decoding_config = self.config.get("decoding", {}) or {}
-        self.pipeline.set_decoding_params(decoding_config)
+        # R2/M5: per-role decoding parameters; fall back to global "decoding"
+        global_decoding = self.config.get("decoding", {}) or {}
+        ctrl_decoding = self.config.get("decoding_controller") or global_decoding
+        self.pipeline.set_decoding_params(ctrl_decoding)
 
         # M3: split use_memory into independent switches; the legacy flag
         # acts as an alias that disables all three when False
@@ -85,7 +82,15 @@ class Mindstorm:
         if self.use_registry and "memory_curator_prompt_file" in self.config:
             with open(self.config["memory_curator_prompt_file"], "r") as infile:
                 self.memory_curator_prompt = infile.read()
-            self.memory_pipeline = self.pipeline.clone()
+            # R2: use a separate model for the curator if configured
+            if curator_model_name == controller_model_name:
+                self.memory_pipeline = self.pipeline.clone()
+            else:
+                self.memory_pipeline = self._make_pipeline(
+                    curator_model_name, config
+                )
+            curator_decoding = self.config.get("decoding_curator") or global_decoding
+            self.memory_pipeline.set_decoding_params(curator_decoding)
             self.memory_pipeline.reset(
                 system_prompt=self.memory_curator_prompt,
                 use_history=False,
@@ -225,14 +230,57 @@ class Mindstorm:
         else:
             camera_names = []
 
+        # R2: monitors may use a different model than the controller
+        if monitor_model_name == controller_model_name:
+            monitor_pipeline = self.pipeline
+        else:
+            monitor_pipeline = self._make_pipeline(monitor_model_name, config)
+        monitor_decoding = self.config.get("decoding_monitor") or global_decoding
+        monitor_pipeline.set_decoding_params(monitor_decoding)
+
         for camera_name in camera_names:
             self.monitors[camera_name] = Monitor(
                 camera_name,
-                self.pipeline.clone(),
+                monitor_pipeline.clone(),
                 self.monitor_system_prompt,
                 meta_analysis_prompt=self.meta_analysis_prompt,
                 upscale_models=upscale_models,
             )
+
+    @staticmethod
+    def _make_pipeline(model_name: str, config: dict[str, Any]) -> Any:
+        """R2: instantiate a model pipeline by name.
+
+        Supports named models from the registry (ChatGPT56Sol, Llama11B, ...),
+        the mock backends (MockLLM, MockVLM), and OpenAI-compatible local
+        servers (when model_name starts with "local/").
+        """
+        available_models: dict[str, type] = {
+            "ChatGPT": ChatGPT41,
+            "ChatGPT55": ChatGPT55,
+            "ChatGPT56Sol": ChatGPT56Sol,
+            "Llama11B": Llama11B,
+            "Llama11B_FP8": Llama11B_FP8,
+            "MockLLM": MockLLM,
+            "MockVLM": MockVLM,
+        }
+
+        # "local/<model-name>" routes through the OpenAI-compatible backend
+        if model_name.startswith("local/"):
+            server_cfg = config.get("local_server", {}) or {}
+            return OpenAICompatibleVLM(
+                base_url=server_cfg.get("base_url", "http://localhost:8000/v1"),
+                model_name=model_name[len("local/"):],
+                api_key=server_cfg.get("api_key", "EMPTY"),
+                use_history=False,
+            )
+
+        if model_name not in available_models:
+            raise ValueError(
+                f"Unknown model: {model_name!r}. "
+                f"Options: {sorted(available_models)} or 'local/<model-name>'"
+            )
+        return available_models[model_name](use_history=False)
 
     def __call__(self, query: str | None = None) -> str:
         if query is None:
