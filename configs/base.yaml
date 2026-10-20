@@ -44,6 +44,48 @@ local_server:
     base_url: ~                                    # e.g. "http://localhost:8000/v1"
     api_key: "EMPTY"
 
+# === action-set variants (R10) ===
+# Per-action step counts.  null = use sim_action_steps with original
+# multipliers (forward/backward x2, rotate x1).  Set to a dict of
+# {action_name: steps} for custom magnitudes (e.g. small/large variants).
+sim_action_steps_per_action: ~
+# Example two-magnitude variant:
+# sim_action_steps_per_action:
+#     move_forward_small: 60
+#     move_forward_large: 180
+#     move_backward_small: 60
+#     move_backward_large: 180
+#     rotate_left_small: 30
+#     rotate_left_large: 90
+#     rotate_right_small: 30
+#     rotate_right_large: 90
+
+# === simulation delay (R7) ===
+sim_delay:
+    mode: "zero"                                       # "zero", "fixed", "scaled_latency"
+    frames: 0                                          # frames for "fixed" mode
+    scale: 1.0                                         # multiplier for "scaled_latency" mode
+sim_physics_dt: 0.016667                               # physics timestep in seconds (1/60 s)
+sim_physics_seed: ~                                    # null = non-deterministic; set for reproducibility
+
+# === task abstraction (R9) ===
+task:
+    type: ~                                            # null, "visual_approach", "station_keeping"
+    goal_distance: 1.0                                 # meters (visual_approach)
+    require_bearing: false                             # require facing the target (visual_approach)
+    bearing_threshold_deg: 30.0                        # degrees (visual_approach)
+    task_step_budget: 100                              # max steps per episode
+    initial_conditions:                                # initial-condition sampling bounds
+        robot_x_min: -5.0
+        robot_x_max: 5.0
+        robot_y_min: -5.0
+        robot_y_max: 5.0
+        robot_z: 0.0
+        target_pose: ~                                 # null = use scene default
+    setpoint: ~                                        # station_keeping set-point {x, y, z}
+    deviation_threshold: 0.5                           # meters (station_keeping)
+episode_seed: 42                                       # base seed for IC sampling
+
 # === parsing (M7) ===
 parse_mode: "strict"                               # "strict" = exact action name inside <result>; "legacy" = last-token fallback
 parse_max_reasks: 1                                # bounded re-asks on parse failure before terminating the episode

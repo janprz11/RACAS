@@ -259,3 +259,42 @@ def validate_step_record(record: dict[str, Any]) -> list[str]:
 def content_hash(text: str) -> str:
     """SHA-256 hash of text content for content-addressed storage."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def load_step_state(jsonl_path: str, step: int) -> dict[str, Any]:
+    """R8: load sim + agent state at a given step from a JSONL run log.
+
+    Returns a dict with keys suitable for passing to
+    ``IsaacSimInterface.reset_state()`` and ``Mindstorm.reset_state()``::
+
+        {
+            "robot_pose": {...},
+            "target_pose": {...},
+            "registry_snapshot": {...},
+            "action_history": [...],
+            "previous_reasoning": "...",
+            "step": int,
+        }
+
+    Raises ``ValueError`` if the step is not found.
+    """
+    with open(jsonl_path) as f:
+        for line in f:
+            record = json.loads(line)
+            if record.get("type") != "step":
+                continue
+            if record.get("step") == step:
+                gt = record.get("ground_truth", {}) or {}
+                state = record.get("state", {}) or {}
+                agent_in = record.get("agent_inputs", {}) or {}
+                return {
+                    "robot_pose": gt.get("robot_pose"),
+                    "target_pose": gt.get("target_pose"),
+                    "registry_snapshot": state.get("registry_snapshot"),
+                    "action_history": None,
+                    "previous_reasoning": agent_in.get(
+                        "previous_reasoning"
+                    ),
+                    "step": step,
+                }
+    raise ValueError(f"Step {step} not found in {jsonl_path}")

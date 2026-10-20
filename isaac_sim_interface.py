@@ -3,6 +3,7 @@
 # simulation app must be initialized first
 
 from color_print import cprint, BLUE, GRAY
+import math
 import numpy as np
 from PIL import Image
 import traceback
@@ -32,6 +33,12 @@ class IsaacSimInterface:
         self.max_instructions = config.get("max_instructions", 25)
         self._step_count = 0
         self._distances = list()
+        self._external_task = False
+
+        # R7: frame counter and inference delay state
+        self._frame_counter: dict[str, int] = {}
+        self._reset_frame_counter()
+        self._last_inference_wall_s: float | None = None
 
         self._initialize_simulation()
 
@@ -77,6 +84,14 @@ class IsaacSimInterface:
             # the renderer does not log "backbuffers are not initialized!"
             # every frame (camera render products are unaffected)
             settings.set("/exts/omni.kit.renderer.core/present/enabled", False)
+
+        # R7: seed physics for reproducibility (GPU reductions may still
+        # introduce residual nondeterminism)
+        physics_seed = self.config.get("sim_physics_seed", None)
+        if physics_seed is not None:
+            settings.set("/physics/seed", int(physics_seed))
+            print(f"Physics seed set to {physics_seed}", flush=True)
+
         print("Async rendering enabled", flush=True)
 
         # import omni modules after SimulationApp is created
@@ -123,21 +138,62 @@ class IsaacSimInterface:
 
         print("Isaac Sim initialized successfully", flush=True)
 
-    def _move_backward(self) -> str:
-        return self._run_action(
-            self.var_backward, "Moving backward", self.action_steps * 2
-        )
+    def _build_action_defs(self) -> dict[str, dict[str, Any]]:
+        """R10: build the action table from config.
 
-    def _move_forward(self) -> str:
-        return self._run_action(
-            self.var_forward, "Moving forward", self.action_steps * 2
-        )
+        When ``sim_action_steps_per_action`` is set, each action name maps to
+        its own step count (enables small/large magnitude variants).  Otherwise
+        the original four actions are used with default step counts.
+        """
+        per_action = self.config.get("sim_action_steps_per_action", None)
 
-    def _rotate_left(self) -> str:
-        return self._run_action(self.var_left, "Rotating left", self.action_steps)
+        if per_action is not None:
+            var_map = {
+                "forward": self.var_forward,
+                "backward": self.var_backward,
+                "left": self.var_left,
+                "right": self.var_right,
+            }
+            defs: dict[str, dict[str, Any]] = {}
+            for name, steps in per_action.items():
+                var = None
+                for key, v in var_map.items():
+                    if key in name:
+                        var = v
+                        break
+                if var is None:
+                    continue
+                defs[name] = {"var": var, "steps": int(steps), "label": name}
+            return defs
 
-    def _rotate_right(self) -> str:
-        return self._run_action(self.var_right, "Rotating right", self.action_steps)
+        # default: original four actions
+        base = self.action_steps
+        return {
+            "move_forward": {
+                "var": self.var_forward,
+                "steps": base * 2,
+                "label": "Moving forward",
+            },
+            "move_backward": {
+                "var": self.var_backward,
+                "steps": base * 2,
+                "label": "Moving backward",
+            },
+            "rotate_left": {
+                "var": self.var_left,
+                "steps": base,
+                "label": "Rotating left",
+            },
+            "rotate_right": {
+                "var": self.var_right,
+                "steps": base,
+                "label": "Rotating right",
+            },
+        }
+
+    def get_action_names(self) -> list[str]:
+        """R10: return sorted list of valid action names."""
+        return sorted(self._action_defs)
 
     def _placeholder_image(self) -> Image.Image:
         return Image.new("RGB", (self.cam_width, self.cam_height), PLACEHOLDER_GRAY)
@@ -177,7 +233,7 @@ class IsaacSimInterface:
 
         settled = False
         for frame in range(max_frames):
-            self.step()
+            self.step(category="settle")
 
             # read velocities from the rigid body
             lin_vel_attr = robot_prim.GetAttribute("physics:velocity")
@@ -363,8 +419,14 @@ class IsaacSimInterface:
         self.var_backward = graph.find_variable("Backward")
 
         self.action_steps = self.config.get("sim_action_steps", 60)
+        self._action_defs = self._build_action_defs()
+        self._last_action_magnitude: dict[str, float] | None = None
 
         print(f"Robot graph loaded: {graph_path}", flush=True)
+        print(
+            f"Action set: {sorted(self._action_defs)}",
+            flush=True,
+        )
 
         self._setup_cameras()
 
@@ -375,19 +437,69 @@ class IsaacSimInterface:
             self.simulation_app = None
         print("Isaac Sim closed", flush=True)
 
+    def _compute_magnitude(
+        self,
+        before_pose: dict[str, Any] | None,
+        after_pose: dict[str, Any] | None,
+        action_frames: int,
+    ) -> dict[str, float] | None:
+        """R10: compute physical displacement and rotation from poses."""
+        if before_pose is None or after_pose is None:
+            return None
+        bp = before_pose["position"]
+        ap = after_pose["position"]
+        dx = ap["x"] - bp["x"]
+        dy = ap["y"] - bp["y"]
+        linear_m = math.sqrt(dx * dx + dy * dy)
+
+        # yaw from quaternion (z-up convention)
+        def _yaw(q: dict[str, float]) -> float:
+            siny = 2.0 * (q["w"] * q["z"] + q["x"] * q["y"])
+            cosy = 1.0 - 2.0 * (q["y"] * q["y"] + q["z"] * q["z"])
+            return math.atan2(siny, cosy)
+
+        bq = before_pose["orientation_quat"]
+        aq = after_pose["orientation_quat"]
+        d_yaw = _yaw(aq) - _yaw(bq)
+        # normalise to [-pi, pi]
+        d_yaw = (d_yaw + math.pi) % (2 * math.pi) - math.pi
+        angular_deg = math.degrees(d_yaw)
+
+        return {
+            "linear_m": round(linear_m, 4),
+            "angular_deg": round(angular_deg, 2),
+            "sim_frames": action_frames,
+        }
+
     def execute_command(self, command: str) -> str:
-        if command == "move_forward":
-            result = self._move_forward()
-        elif command == "move_backward":
-            result = self._move_backward()
-        elif command == "rotate_left":
-            result = self._rotate_left()
-        elif command == "rotate_right":
-            result = self._rotate_right()
-        else:
+        # R7: reset frame counter for this control step
+        self._reset_frame_counter()
+
+        # R10: data-driven action dispatch
+        action_def = self._action_defs.get(command)
+        if action_def is None:
             return f"Unknown command: {command}"
 
+        # R10: record pose before action
+        gt_before = self.get_ground_truth()
+        before_pose = gt_before.get("robot_pose")
+
+        result = self._run_action(
+            action_def["var"], action_def["label"], action_def["steps"]
+        )
+
+        # R10: record pose after action and compute physical magnitude
+        gt_after = self.get_ground_truth()
+        after_pose = gt_after.get("robot_pose")
+        self._last_action_magnitude = self._compute_magnitude(
+            before_pose, after_pose, action_def["steps"]
+        )
+
         self._step_count += 1
+
+        # inline completion checks (skipped when an external task is active)
+        if getattr(self, "_external_task", False):
+            return result
 
         # record distance and check proximity in a single call
         d = self.get_distance_to_target()
@@ -419,7 +531,7 @@ class IsaacSimInterface:
 
         # step multiple frames so all render products resolve
         for _ in range(len(self.cameras) + 1):
-            self.step()
+            self.step(category="camera_flush")
 
         for cam_name, cam_sensor in self.cameras.items():
             try:
@@ -552,6 +664,74 @@ class IsaacSimInterface:
 
         return gt
 
+    def reset_state(
+        self,
+        robot_pose: dict[str, Any] | None = None,
+        target_pose: dict[str, Any] | None = None,
+    ) -> None:
+        """R8: teleport robot and/or target, zero velocities, reset counters.
+
+        Pose dicts use the same format as ``get_ground_truth()``::
+
+            {"position": {"x": ..., "y": ..., "z": ...},
+             "orientation_quat": {"w": ..., "x": ..., "y": ..., "z": ...}}
+        """
+        from pxr import Gf, UsdGeom, UsdPhysics
+
+        if robot_pose is not None and self.robot_body_path:
+            prim = self.stage.GetPrimAtPath(self.robot_body_path)
+            xformable = UsdGeom.Xformable(prim)
+            xformable.ClearXformOpOrder()
+            pos = robot_pose["position"]
+            xformable.AddTranslateOp().Set(
+                Gf.Vec3d(pos["x"], pos["y"], pos["z"])
+            )
+            q = robot_pose["orientation_quat"]
+            xformable.AddOrientOp().Set(
+                Gf.Quatd(q["w"], Gf.Vec3d(q["x"], q["y"], q["z"]))
+            )
+            # zero velocities via rigid body API
+            if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                prim.GetAttribute("physics:velocity").Set(
+                    Gf.Vec3f(0, 0, 0)
+                )
+                prim.GetAttribute("physics:angularVelocity").Set(
+                    Gf.Vec3f(0, 0, 0)
+                )
+
+        if target_pose is not None and self.target_prim_path:
+            prim = self.stage.GetPrimAtPath(self.target_prim_path)
+            xformable = UsdGeom.Xformable(prim)
+            xformable.ClearXformOpOrder()
+            pos = target_pose["position"]
+            xformable.AddTranslateOp().Set(
+                Gf.Vec3d(pos["x"], pos["y"], pos["z"])
+            )
+            q = target_pose["orientation_quat"]
+            xformable.AddOrientOp().Set(
+                Gf.Quatd(q["w"], Gf.Vec3d(q["x"], q["y"], q["z"]))
+            )
+            # update cached target position for proximity check
+            self.target_world_pos = np.array([
+                pos["x"], pos["y"], pos["z"]
+            ])
+
+        # reset task state
+        self.task_completed = False
+        self.completion_reason = None
+        self._step_count = 0
+        self._distances = list()
+        self._last_settle_status = None
+        self._reset_frame_counter()
+
+        # step a few frames to let physics settle after teleport
+        for _ in range(10):
+            self.step()
+
+        d = self.get_distance_to_target()
+        if d is not None:
+            self._distances.append(d)
+
     def get_distance_to_target(self) -> float | None:
         if not self.proximity_enabled:
             return None
@@ -573,9 +753,50 @@ class IsaacSimInterface:
         )
         return distance
 
-    def step(self) -> None:
+    def _reset_frame_counter(self) -> None:
+        """R7: reset per-step frame counter."""
+        self._frame_counter = {
+            "action": 0,
+            "camera_flush": 0,
+            "settle": 0,
+            "delay": 0,
+        }
+
+    def get_frame_counts(self) -> dict[str, int]:
+        """R7: return a copy of the current frame counter."""
+        return dict(self._frame_counter)
+
+    def _apply_inference_delay(self) -> None:
+        """R7: advance simulation to model inference latency."""
+        delay_cfg = self.config.get("sim_delay", {}) or {}
+        mode = delay_cfg.get("mode", "zero")
+        if mode == "zero":
+            return
+        elif mode == "fixed":
+            n_frames = int(delay_cfg.get("frames", 0))
+        elif mode == "scaled_latency":
+            scale = float(delay_cfg.get("scale", 1.0))
+            dt = float(self.config.get("sim_physics_dt", 1.0 / 60.0))
+            measured_s = self._last_inference_wall_s or 0.0
+            n_frames = int((measured_s * scale) / dt)
+        else:
+            return
+        if n_frames > 0:
+            cprint(
+                f"[SIM] Inference delay: {n_frames} frames ({mode})",
+                color=GRAY,
+                flush=True,
+            )
+            for _ in range(n_frames):
+                self.step(category="delay")
+
+    def step(self, category: str = "action") -> None:
+        """Advance simulation one frame.  R7: track frames per category."""
         if self.world is not None:
             self.world.step(render=True)
+            self._frame_counter[category] = (
+                self._frame_counter.get(category, 0) + 1
+            )
 
     def write_distance_log(self, log_file: str, max_instructions: int) -> None:
         if not self._distances:

@@ -18,6 +18,7 @@ from image_upscale import (
 import json
 import logging
 from mindstorm import Mindstorm
+from tasks import make_task
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 import openai
@@ -276,6 +277,21 @@ class Brain:
 
         debug = self.config.get("debug", True)
 
+        # R9: task abstraction (optional; when configured, the task owns
+        # initial-condition sampling, success testing, and termination)
+        task = make_task(self.config)
+        if task is not None:
+            # tell the interface to skip its inline completion checks
+            if hasattr(self.interface, "_external_task"):
+                self.interface._external_task = True
+        _task_info: dict[str, Any] | None = None
+
+        # R9: multi-episode support -- when a task is configured we can run
+        # multiple episodes with sampled initial conditions.  When no task is
+        # present, num_episodes defaults to 1 for backward compatibility.
+        num_episodes = self.config.get("num_episodes", 1) if task is not None else 1
+        base_seed = self.config.get("episode_seed", 42)
+
         # main control loop; runs until task completes, runtime expires, or
         # the operator stops the run with Ctrl+C (the intended way to end
         # runs whose completion is judged by a human)
@@ -314,11 +330,17 @@ class Brain:
                 # retrying a whole step is safe: nothing is recorded until
                 # the controller has produced its final command
                 try:
+                    _t0 = time.time()
                     response = call_with_api_retry(
                         mindstorm,
                         attempts=self.config.get("api_retry_attempts", 5),
                         delay=self.config.get("api_retry_delay", 60),
                     )
+                    # R7: record inference wall time on the interface for
+                    # scaled_latency delay mode
+                    _inference_wall_s = time.time() - _t0
+                    if hasattr(self.interface, "_last_inference_wall_s"):
+                        self.interface._last_inference_wall_s = _inference_wall_s
                 except ValueError as e:
                     # M7: parse_failure from strict mode -- terminate the
                     # episode instead of crashing the whole run
@@ -354,6 +376,29 @@ class Brain:
                     command = tokens[-1]
 
                 result = self.interface.execute_command(command)
+
+                # R7: apply inference delay (sim evolves during modelled
+                # inference time for moving targets / disturbances)
+                apply_delay = getattr(
+                    self.interface, "_apply_inference_delay", None
+                )
+                if apply_delay is not None:
+                    apply_delay()
+
+                # R9: task-level success/termination check
+                if task is not None:
+                    get_gt = getattr(
+                        self.interface, "get_ground_truth", None
+                    )
+                    if get_gt is not None:
+                        gt = get_gt()
+                        _task_info = task.step(gt)
+                        if _task_info["is_terminated"]:
+                            self.interface.task_completed = True
+                            self.interface.completion_reason = (
+                                _task_info["termination_reason"]
+                            )
+
                 mindstorm.record_action_result(result)
 
                 # forward pending interface events to mindstorm memory
@@ -371,6 +416,21 @@ class Brain:
                         "execution_result": result if result else "Command executed",
                         "image": iter_image_name,
                     }
+                    # R7: frame counts per category
+                    get_fc = getattr(
+                        self.interface, "get_frame_counts", None
+                    )
+                    if get_fc is not None:
+                        entry["frame_counts"] = get_fc()
+                    # R10: physical action magnitude
+                    mag = getattr(
+                        self.interface, "_last_action_magnitude", None
+                    )
+                    if mag is not None:
+                        entry["action_magnitude"] = mag
+                    # R9: task-relative coordinates
+                    if _task_info is not None:
+                        entry["task"] = _task_info
                     entry.update(mindstorm.last_interaction)
                     self._append_jsonl(jsonl_path, entry)
 

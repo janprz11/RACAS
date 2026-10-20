@@ -55,6 +55,26 @@ def validate_config(config: dict[str, Any], strict: bool = False) -> list[str]:
     if config.get("interface") == "isaac_sim" and "settle" not in config:
         issues.append("Missing 'settle' block (required for isaac_sim)")
 
+    # R7: sim_delay block
+    delay = config.get("sim_delay")
+    if delay is not None and isinstance(delay, dict):
+        mode = delay.get("mode", "zero")
+        if mode not in ("zero", "fixed", "scaled_latency"):
+            issues.append(
+                f"sim_delay.mode must be 'zero', 'fixed', or "
+                f"'scaled_latency', got {mode!r}"
+            )
+
+    # R9: task block
+    task = config.get("task")
+    if task is not None and isinstance(task, dict):
+        task_type = task.get("type")
+        valid_types = (None, "visual_approach", "station_keeping")
+        if task_type not in valid_types:
+            issues.append(
+                f"task.type must be one of {valid_types}, got {task_type!r}"
+            )
+
     # prompt files
     prompt_keys = [
         "controller_system_prompt_file",

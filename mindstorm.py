@@ -603,6 +603,51 @@ class Mindstorm:
             future.result()
         self._pending_memory_futures.clear()
 
+    def reset_state(
+        self,
+        registry_dict: dict[str, Any] | None = None,
+        action_history: list[dict[str, Any]] | None = None,
+        previous_reasoning: str | None = None,
+        step: int = 0,
+    ) -> None:
+        """R8: inject a complete agent state for a new episode or replay."""
+        import copy
+
+        # flush any pending memory updates from the previous episode
+        self._wait_for_memory_updates()
+
+        if registry_dict is not None:
+            self.landmark_memory = LandmarkMemory.from_dict(registry_dict)
+            self._registry_version = 0
+        if self.use_registry:
+            self.environment_memory = self.landmark_memory.render(step)
+        else:
+            self.environment_memory = "Memory disabled."
+
+        if action_history is not None:
+            self._action_history = copy.deepcopy(action_history)
+        else:
+            self._action_history = [
+                {
+                    "step": step,
+                    "command": "Reset position.",
+                    "result": None,
+                    "new_run": True,
+                }
+            ]
+
+        if previous_reasoning is not None:
+            self.last_thinking = previous_reasoning
+        else:
+            self.last_thinking = "(none yet - this is the first step)"
+
+        self.react_step = step
+
+        # re-snapshot initial state for M4 logging
+        self._initial_registry = self.landmark_memory.to_dict()
+        self._initial_history = copy.deepcopy(self._action_history)
+        self._initial_reasoning = self.last_thinking
+
     def close(self) -> None:
         # flush queued memory updates so trailing events are still curated
         self._wait_for_memory_updates()
