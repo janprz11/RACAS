@@ -169,5 +169,47 @@ class TestContentHash(unittest.TestCase):
         self.assertNotEqual(h1, h2)
 
 
+class TestParquetConsolidation(unittest.TestCase):
+
+    def test_roundtrip(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            self.skipTest("pandas not installed")
+        try:
+            import pyarrow  # noqa: F401
+        except ImportError:
+            self.skipTest("pyarrow not installed")
+
+        from step_log import consolidate_to_parquet
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sl = StepLogger(tmpdir, run_id="parquet_test")
+
+            for i in range(3):
+                rec = StepRecord("parquet_test", i)
+                rec.set_agent_outputs(
+                    parsed_action="move_forward", parse_status="ok"
+                )
+                sl.write_step(rec)
+
+            summary = EpisodeSummary(
+                "parquet_test", "completed", "goal", 3
+            )
+            sl.write_summary(summary)
+
+            parquet_path = consolidate_to_parquet(sl.jsonl_path)
+            self.assertTrue(os.path.exists(parquet_path))
+
+            df = pd.read_parquet(parquet_path)
+            self.assertEqual(len(df), 4)  # 3 steps + 1 summary
+            self.assertEqual(
+                df[df["type"] == "step"].shape[0], 3
+            )
+            self.assertEqual(
+                df[df["type"] == "episode_summary"].shape[0], 1
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

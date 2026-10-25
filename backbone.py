@@ -61,7 +61,7 @@ __all__ = [
     "ChatGPT56Sol",
     "MockLLM",
     "MockVLM",
-    "OpenAICompatibleVLM",
+    "Qwen27B",
 ]
 
 _pipeline_locks: dict[int, threading.Lock] = dict()
@@ -318,6 +318,7 @@ class AbstractLocalVLM(AbstractVLM):
         prompt: str,
         image: Image.Image | None = None,
         max_new_tokens: int = 256,
+        prefill: bool = False,
     ) -> str:
         # build multimodal payload with optional image and text
         if hasattr(self, "history"):
@@ -330,7 +331,9 @@ class AbstractLocalVLM(AbstractVLM):
         payload[-1]["content"].append({"type": "text", "text": prompt})
 
         with self._lock:
-            response = self._send_payload(payload, max_new_tokens=max_new_tokens)
+            response = self._send_payload(
+                payload, max_new_tokens=max_new_tokens, prefill=prefill,
+            )
 
         payload.append(
             {"role": "assistant", "content": [{"type": "text", "text": response}]}
@@ -364,6 +367,20 @@ class AbstractLocalVLM(AbstractVLM):
         self, payload: list[dict[str, Any]], max_new_tokens: int = 256
     ) -> str:
         pass
+
+    def _forward_logits(
+        self,
+        payload: list[dict[str, Any]],
+        continuation: str,
+    ) -> Any:
+        """Run a forward pass and return logits at the last token position.
+
+        Subclasses that support logit extraction (R3) should override this.
+        The default raises ``NotImplementedError``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support logit extraction"
+        )
 
     def clone(self) -> "AbstractLocalVLM":
         rv = type(self)(
@@ -694,7 +711,8 @@ class AbstractLlamaLLM(AbstractLocalLLM):
         )
 
     def _send_payload(
-        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
+        self, payload: list[dict[str, Any]], max_new_tokens: int = 256,
+        **kwargs: Any,
     ) -> str:
         # M5: pass explicit decoding parameters to the pipeline
         gen_kwargs: dict[str, Any] = dict(max_new_tokens=max_new_tokens)
@@ -720,7 +738,8 @@ class AbstractLlamaVLM(AbstractLocalVLM):
         return transformers.AutoProcessor.from_pretrained(self.MODEL_ID, token=HF_TOKEN)
 
     def _send_payload(
-        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
+        self, payload: list[dict[str, Any]], max_new_tokens: int = 256,
+        **kwargs: Any,
     ) -> str:
         # get all the images from the payload
         images = list()
@@ -823,6 +842,152 @@ class Llama11B_FP8(AbstractLlamaVLM):
 
 
 # ---------------------------------------------------------------------------
+# R2: Qwen3.6 multimodal backend -- direct HuggingFace load
+# ---------------------------------------------------------------------------
+
+
+class AbstractQwenVLM(AbstractLocalVLM):
+    """Local Qwen3.6 VLM loaded via HuggingFace Transformers.
+
+    Uses ``AutoModelForMultimodalLM`` + ``AutoProcessor``.  Native thinking
+    mode is disabled so the model follows RACAS's own ``<think>``/``<result>``
+    prompt instructions.
+    """
+
+    def _make_model(self) -> Any:
+        return transformers.AutoModelForMultimodalLM.from_pretrained(
+            self.MODEL_ID,
+            token=HF_TOKEN,
+            dtype=torch.bfloat16,
+            device_map="auto",
+        )
+
+    def _make_processor(self) -> Any:
+        return transformers.AutoProcessor.from_pretrained(
+            self.MODEL_ID, token=HF_TOKEN,
+        )
+
+    # Prefill string injected as the start of every assistant turn so the
+    # model is forced to begin with structured reasoning.  The unfinished
+    # sentence makes it hard for the model to immediately close the tag.
+    _ASSISTANT_PREFILL = "<think>\nAnalysing the situation step by step:\n"
+
+    def _send_payload(
+        self,
+        payload: list[dict[str, Any]],
+        max_new_tokens: int = 256,
+        prefill: bool = False,
+        return_token_counts: bool = False,
+    ) -> str | tuple[str, int, int]:
+        if prefill:
+            # Append a partial assistant message so the model is forced to
+            # begin with structured reasoning inside <think> tags.
+            effective = list(payload) + [
+                {"role": "assistant", "content": self._ASSISTANT_PREFILL},
+            ]
+            template_kwargs = dict(
+                add_generation_prompt=False,
+                continue_final_message=True,
+            )
+        else:
+            effective = payload
+            template_kwargs = dict(add_generation_prompt=True)
+
+        inputs = self._processor.apply_chat_template(
+            effective,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            enable_thinking=False,
+            **template_kwargs,
+        ).to(self._model.device)
+
+        prompt_tokens = inputs["input_ids"].shape[-1]
+
+        # M5: pass explicit decoding parameters to model.generate
+        gen_kwargs: dict[str, Any] = dict(max_new_tokens=max_new_tokens)
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            gen_kwargs["temperature"] = decoding["temperature"]
+            if decoding["temperature"] > 0:
+                gen_kwargs["do_sample"] = True
+        if decoding.get("top_p") is not None:
+            gen_kwargs["top_p"] = decoding["top_p"]
+            gen_kwargs["do_sample"] = True
+
+        # generate and decode only the new tokens
+        output = self._model.generate(**inputs, **gen_kwargs)
+        generated_ids = output[0][prompt_tokens:]
+        completion_tokens = len(generated_ids)
+        decoded = self._processor.decode(generated_ids, skip_special_tokens=True)
+        if prefill:
+            decoded = self._ASSISTANT_PREFILL + decoded
+        if return_token_counts:
+            return decoded, prompt_tokens, completion_tokens
+        return decoded
+
+    def _forward_logits(
+        self,
+        payload: list[dict[str, Any]],
+        continuation: str,
+    ) -> Any:
+        """Run a forward pass and return logits at the last token position.
+
+        Args:
+            payload: Chat messages (same format as ``_send_payload``).
+            continuation: Text appended as an unfinished assistant message
+                (e.g. the reasoning plus ``</think>\\n<result>``).  The logits
+                at the final token of this continuation are returned.
+
+        Returns:
+            1-D float32 tensor of shape ``(vocab_size,)`` on CPU.
+        """
+        _ensure_torch()
+
+        # Build the base prompt up to the assistant turn using the chat
+        # template, then tokenise the continuation separately and
+        # concatenate.  This avoids issues where enable_thinking=False
+        # causes the template to modify <think>/<result> tags inside the
+        # continuation, breaking continue_final_message matching.
+        base_inputs = self._processor.apply_chat_template(
+            list(payload),
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            enable_thinking=False,
+            add_generation_prompt=True,
+        )
+        base_ids = base_inputs["input_ids"][0]  # 1-D tensor
+
+        # Tokenise the continuation as raw text (no special tokens)
+        cont_ids = self._processor.tokenizer.encode(
+            continuation, add_special_tokens=False, return_tensors="pt",
+        )[0]  # 1-D tensor
+
+        # Concatenate and build inputs
+        input_ids = torch.cat([base_ids, cont_ids]).unsqueeze(0)
+        attention_mask = torch.ones_like(input_ids)
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        inputs = {k: v.to(self._model.device) for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = self._model.forward(**inputs)
+
+        # logits shape: (1, seq_len, vocab_size) -- take last position
+        return outputs.logits[0, -1, :].detach().float().cpu()
+
+
+class Qwen27B(AbstractQwenVLM):
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "Qwen/Qwen3.6-27B"
+
+
+# ---------------------------------------------------------------------------
 # R2: Mock backend -- scripted or cycling responses for tests
 # ---------------------------------------------------------------------------
 
@@ -904,6 +1069,7 @@ class MockVLM(AbstractVLM):
         prompt: str,
         image: Image.Image | None = None,
         max_new_tokens: int = 256,
+        **kwargs: Any,
     ) -> str:
         self._last_prompt = prompt
         resp = self._responses[self._call_count % len(self._responses)]
@@ -924,142 +1090,3 @@ class MockVLM(AbstractVLM):
         self._use_history = use_history
 
 
-# ---------------------------------------------------------------------------
-# R2: OpenAI-compatible local server backend (vLLM / SGLang)
-# ---------------------------------------------------------------------------
-
-
-class OpenAICompatibleVLM(AbstractRemoteVLM):
-    """Connects to a local vLLM or SGLang server via the OpenAI API protocol.
-
-    Unlike the ChatGPT classes, the model name and base URL are set from
-    config rather than hardcoded.  Set ``local_server.base_url`` and
-    ``local_server.model`` in the experiment config.
-
-    Usage::
-
-        pipeline = OpenAICompatibleVLM(
-            base_url="http://localhost:8000/v1",
-            model_name="Qwen/Qwen3-27B",
-        )
-    """
-
-    def __init__(
-        self,
-        system_prompt: str | None = None,
-        use_history: bool = True,
-        client: Any = None,
-        base_url: str = "http://localhost:8000/v1",
-        model_name: str = "default",
-        api_key: str = "EMPTY",
-    ) -> None:
-        self._base_url = base_url
-        self._model_name = model_name
-        self._api_key = api_key
-        super().__init__(
-            system_prompt=system_prompt,
-            use_history=use_history,
-            client=client,
-        )
-
-    @property
-    def MODEL_ID(self) -> str:
-        return self._model_name
-
-    def _make_client(self) -> openai.OpenAI:
-        return openai.OpenAI(
-            base_url=self._base_url,
-            api_key=self._api_key,
-            timeout=300.0,
-            max_retries=3,
-        )
-
-    def _send_payload(
-        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
-    ) -> str:
-        # reformat payload to standard OpenAI messages format
-        messages = list()
-        for message in payload:
-            if message["role"] == "system":
-                # system messages may be stored as plain str or list
-                content = message["content"]
-                if isinstance(content, list):
-                    content = content[0]["text"]
-                messages.append({"role": "system", "content": content})
-            elif message["role"] == "user":
-                content = list()
-                for item in message["content"]:
-                    if item["type"] == "text":
-                        content.append({"type": "text", "text": item["text"]})
-                    elif item["type"] == "image":
-                        try:
-                            buffered = BytesIO()
-                            item["image"].save(buffered, format="PNG")
-                            encoded_image = base64.b64encode(
-                                buffered.getvalue()
-                            ).decode("utf-8")
-                            content.append(
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/png;base64,{encoded_image}"
-                                    },
-                                }
-                            )
-                        except OSError as e:
-                            logging.warning(
-                                f"Failed to process image: {e}. Skipping image."
-                            )
-                            content.append(
-                                {
-                                    "type": "text",
-                                    "text": "[Image processing failed]",
-                                }
-                            )
-                messages.append({"role": "user", "content": content})
-            elif message["role"] == "assistant":
-                content = message["content"]
-                if isinstance(content, list):
-                    content = content[0]["text"]
-                messages.append({"role": "assistant", "content": content})
-
-        api_kwargs: dict[str, Any] = dict(
-            model=self._model_name,
-            messages=messages,
-            max_completion_tokens=max_new_tokens,
-        )
-        decoding = getattr(self, "_decoding_params", {})
-        if decoding.get("temperature") is not None:
-            api_kwargs["temperature"] = decoding["temperature"]
-        if decoding.get("top_p") is not None:
-            api_kwargs["top_p"] = decoding["top_p"]
-        if decoding.get("seed") is not None:
-            api_kwargs["seed"] = decoding["seed"]
-
-        response = self._client.chat.completions.create(**api_kwargs)
-        content = response.choices[0].message.content
-        if content is None:
-            raise RuntimeError(
-                "Server returned no content "
-                f"(finish_reason={response.choices[0].finish_reason})"
-            )
-        return content
-
-    def clone(self) -> "OpenAICompatibleVLM":
-        rv = OpenAICompatibleVLM(
-            system_prompt=self._system_prompt,
-            use_history=self._use_history,
-            client=self._client,
-            base_url=self._base_url,
-            model_name=self._model_name,
-            api_key=self._api_key,
-        )
-        if hasattr(self, "history"):
-            assert not hasattr(rv, "_history")
-            rv.history = deepcopy(self.history)
-        else:
-            assert not hasattr(rv, "history")
-            rv._history = deepcopy(self._history)
-        if hasattr(self, "_decoding_params"):
-            rv._decoding_params = dict(self._decoding_params)
-        return rv

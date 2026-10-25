@@ -6,4 +6,11 @@
 
 # Output Guidelines
 1. First, conduct thorough analytical reasoning within `<think></think>` tags to evaluate all available information. Be detailed and explicit rather than brief: interpret the monitor feedback, bring in the relevant landmarks and their relations from the environment memory (especially when the goal is not currently visible), check consistency with the recent operation log, weigh at least one alternative action, and explain why the chosen action best advances the overall objective. A one-line justification is not acceptable.
-2. Then, determine precisely **one** optimal command for the current operational context and return its name  within `<result></result>` tags. Make sure that the command chosen is consistens with your reasoning.
+2. Then, determine precisely **one** optimal command for the current operational context and return its name  within `<result></result>` tags. Make sure that the command chosen is consistent with your reasoning.
+
+# Example Response Format
+<think>
+Analysing the situation step by step:
+The forward camera shows an open corridor with no obstacles. The left camera shows shelving, and the right camera shows a wall. The target was last seen to the left based on the environment memory. My previous action was move_forward, which brought me closer to the intersection. Now I should rotate left to face the direction where the target was last observed. An alternative would be to continue forward, but that moves away from the target's known position. Rotating left aligns with the environment memory and is the most efficient next step.
+</think>
+<result>rotate_left</result>

@@ -291,10 +291,60 @@ def load_step_state(jsonl_path: str, step: int) -> dict[str, Any]:
                     "robot_pose": gt.get("robot_pose"),
                     "target_pose": gt.get("target_pose"),
                     "registry_snapshot": state.get("registry_snapshot"),
-                    "action_history": None,
+                    "action_history": record.get("action_history"),
+                    "rendered_history": agent_in.get("rendered_history"),
                     "previous_reasoning": agent_in.get(
                         "previous_reasoning"
                     ),
                     "step": step,
                 }
     raise ValueError(f"Step {step} not found in {jsonl_path}")
+
+
+def consolidate_to_parquet(
+    jsonl_path: str, parquet_path: str | None = None
+) -> str:
+    """Read steps.jsonl and write a consolidated Parquet file.
+
+    Nested dicts and lists are stored as JSON strings in the Parquet
+    columns to avoid schema explosion from deeply nested structures.
+
+    Returns the path of the written Parquet file.
+    """
+    import pandas as pd
+
+    if parquet_path is None:
+        parquet_path = jsonl_path.replace(".jsonl", ".parquet")
+
+    records: list[dict[str, Any]] = []
+    with open(jsonl_path) as f:
+        for line in f:
+            record = json.loads(line)
+            flat: dict[str, Any] = {}
+            for key, value in record.items():
+                if isinstance(value, (dict, list)):
+                    flat[key] = json.dumps(value, default=str)
+                else:
+                    flat[key] = value
+            records.append(flat)
+
+    df = pd.DataFrame(records)
+    df.to_parquet(parquet_path, engine="pyarrow", index=False)
+    logger.info("Consolidated %d records to %s", len(records), parquet_path)
+    return parquet_path
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 3 or sys.argv[1] != "consolidate":
+        print(
+            "Usage: python step_log.py consolidate <log_dir> [output.parquet]"
+        )
+        sys.exit(1)
+
+    log_dir = sys.argv[2]
+    _jsonl = os.path.join(log_dir, "steps.jsonl")
+    _pq = sys.argv[3] if len(sys.argv) > 3 else None
+    out = consolidate_to_parquet(_jsonl, _pq)
+    print(f"Written: {out}")

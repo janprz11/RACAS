@@ -1,6 +1,6 @@
 # === algorithm defaults ===
 algorithm: "mindstorm"                            # algorithm to use; "mindstorm" or "mindstorm_random"
-model: "ChatGPT56Sol"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8", "MockLLM", "MockVLM", "local/<name>"]
+model: "Qwen27B"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8", "Qwen27B", "MockLLM", "MockVLM"]
 # R2: per-role model overrides (null = use 'model' for all roles)
 model_controller: ~                               # controller model override
 model_monitor: ~                                  # monitor model override
@@ -38,11 +38,6 @@ decoding_controller: ~
 decoding_monitor: ~
 decoding_curator: ~
 
-# R2: OpenAI-compatible local server settings (for vLLM/SGLang)
-# Used when model name starts with "local/", e.g. model: "local/Qwen/Qwen3-27B"
-local_server:
-    base_url: ~                                    # e.g. "http://localhost:8000/v1"
-    api_key: "EMPTY"
 
 # === action-set variants (R10) ===
 # Per-action step counts.  null = use sim_action_steps with original
@@ -97,6 +92,14 @@ settle:
     angular_threshold: 0.01                        # rad/s
     max_frames: 120                                # max frames to wait for settle
     log_velocities: True                           # log velocities every step
+
+# === action distribution readout (R3) ===
+action_readout:
+    enabled: false                                 # master switch; requires a local VLM backend
+    mode: "single"                                 # "single", "rao_blackwell", "no_reasoning"
+    n_samples: 8                                   # reasoning samples for rao_blackwell mode
+    label_permutation: false                       # measure label-order bias
+    label_permutation_seed: ~                      # null = random; set for reproducibility
 
 # === prompt file defaults ===
 

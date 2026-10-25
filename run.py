@@ -18,6 +18,7 @@ from image_upscale import (
 import json
 import logging
 from mindstorm import Mindstorm
+from step_log import StepRecord, EpisodeSummary, StepLogger
 from tasks import make_task
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
@@ -52,6 +53,7 @@ for name in (
     "routing_utilities.router",
     "routing_utilities.arbitrator",
     "routing_utilities.test_service",
+    "transformers",
 ):
     logging.getLogger(name).setLevel(logging.CRITICAL)
     logging.getLogger(name).disabled = True
@@ -272,8 +274,11 @@ class Brain:
         save_logs = self.config.get("save_logs", False)
         run_log_dir = None
         jsonl_path = None
+        step_logger = None
         if save_logs:
             run_log_dir, jsonl_path = self._create_run_log_dir()
+            run_id = os.path.basename(run_log_dir)
+            step_logger = StepLogger(run_log_dir, run_id)
 
         debug = self.config.get("debug", True)
 
@@ -401,14 +406,18 @@ class Brain:
 
                 mindstorm.record_action_result(result)
 
-                # forward pending interface events to mindstorm memory
+                # forward pending interface events to mindstorm memory;
+                # capture the list first for R5 logging
+                pending_events: list[dict] = []
                 get_events = getattr(self.interface, "get_pending_events", None)
                 if get_events is not None:
-                    for event in get_events():
+                    pending_events = list(get_events())
+                    for event in pending_events:
                         mindstorm.update_memory_with_event(event)
 
                 # write iteration data to the JSONL run log
                 if save_logs:
+                    # legacy run.jsonl entry (kept for backward compat)
                     entry = {
                         "iteration": global_step,
                         "timestamp": datetime.now().isoformat(),
@@ -433,6 +442,96 @@ class Brain:
                         entry["task"] = _task_info
                     entry.update(mindstorm.last_interaction)
                     self._append_jsonl(jsonl_path, entry)
+
+                    # R5: structured step record
+                    li = mindstorm.last_interaction
+                    rec = StepRecord(run_id, global_step)
+                    rec.set("inference_wall_s", _inference_wall_s)
+
+                    rec.set_agent_inputs(
+                        proprioceptive_state=mindstorm.robot_position_str,
+                        visual_query=li.get("monitor_prompt"),
+                        image_refs=[iter_image_name],
+                        monitor_descriptions=li.get("monitor_responses"),
+                        previous_reasoning=li.get("previous_reasoning"),
+                        rendered_history=mindstorm._render_react_history(),
+                        rendered_registry=li.get("environment_memory"),
+                        registry_version=li.get("registry_version"),
+                    )
+                    rec.set("system_prompt_hash", li.get("system_prompt_hash"))
+
+                    rec.set_agent_outputs(
+                        raw_responses={"controller": li.get("full_response")},
+                        think_content=li.get("thinking_content"),
+                        parsed_action=li.get("command"),
+                        action_distribution=li.get("action_distribution"),
+                        parse_status=li.get("parse_status"),
+                    )
+                    if li.get("action_distribution_detail"):
+                        rec.set("action_distribution_detail",
+                                li["action_distribution_detail"])
+
+                    rec.set_execution(
+                        hal_command=command,
+                        action_magnitudes=getattr(
+                            self.interface, "_last_action_magnitude", None
+                        ),
+                        before_pose=getattr(
+                            self.interface, "_last_before_pose", None
+                        ),
+                        after_pose=getattr(
+                            self.interface, "_last_after_pose", None
+                        ),
+                        executed_result=result if result else "Command executed",
+                    )
+
+                    # ground truth (only for interfaces that support it)
+                    get_gt_log = getattr(
+                        self.interface, "get_ground_truth", None
+                    )
+                    if get_gt_log is not None:
+                        gt_log = get_gt_log()
+                        rec.set_ground_truth(
+                            robot_pose=gt_log.get("robot_pose"),
+                            robot_velocity=gt_log.get("robot_velocity"),
+                            settle_status=gt_log.get("settle_status"),
+                            target_pose=gt_log.get("target_pose"),
+                            landmark_poses=gt_log.get("landmark_poses"),
+                        )
+
+                    rec.set_state(
+                        registry_snapshot=mindstorm.landmark_memory.to_dict(),
+                        curator_delta=getattr(
+                            mindstorm, "_last_curator_delta", None
+                        ),
+                        curator_merge_result=(
+                            str(mindstorm._last_curator_result)
+                            if getattr(mindstorm, "_last_curator_result", None)
+                            else None
+                        ),
+                        curator_start_time=getattr(
+                            mindstorm, "_last_curator_start", None
+                        ),
+                        curator_end_time=getattr(
+                            mindstorm, "_last_curator_end", None
+                        ),
+                    )
+
+                    rec.set_events(perturbations=pending_events)
+
+                    # custom fields: frame counts, action magnitude, task
+                    if get_fc is not None:
+                        rec.set("frame_counts", get_fc())
+                    if mag is not None:
+                        rec.set("action_magnitude", mag)
+                    if _task_info is not None:
+                        rec.set("task", _task_info)
+                    rec.set(
+                        "action_history",
+                        list(mindstorm._action_history),
+                    )
+
+                    step_logger.write_step(rec)
 
                     # rewrite the action history and step count every step so
                     # they survive even a hard kill (SIGKILL) of the process
@@ -541,6 +640,33 @@ class Brain:
                     "april_tag_seen": april_tag_seen,
                 },
             )
+
+            # R5: structured episode summary in steps.jsonl
+            if step_logger is not None:
+                step_logger.write_summary(EpisodeSummary(
+                    run_id=run_id,
+                    outcome=outcome,
+                    termination_reason=outcome,
+                    steps=global_step,
+                    censored=(outcome in ("interrupted", "timeout")),
+                    initial_state={
+                        "M_0": (
+                            mindstorm._initial_registry
+                            if hasattr(mindstorm, "_initial_registry")
+                            else {}
+                        ),
+                        "H_0": (
+                            mindstorm._initial_history
+                            if hasattr(mindstorm, "_initial_history")
+                            else []
+                        ),
+                        "R_0": (
+                            mindstorm._initial_reasoning
+                            if hasattr(mindstorm, "_initial_reasoning")
+                            else ""
+                        ),
+                    },
+                ))
 
         self._save_final_images(result_dir, "debug_stitched_image_run")
 
@@ -798,6 +924,13 @@ def main(config: DictConfig) -> None:
             brain.run_mindstorm()
         else:
             raise ValueError(f"Unknown algorithm: {config['algorithm']}")
+    except Exception as e:
+        # Print to stdout so the error is visible even when Hydra
+        # redirects stderr to its output directory
+        import traceback
+        cprint(f"FATAL: {type(e).__name__}: {e}", color=YELLOW, flush=True)
+        traceback.print_exc()
+        raise
     finally:
         brain.close()
 

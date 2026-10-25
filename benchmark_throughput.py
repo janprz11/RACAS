@@ -4,18 +4,19 @@
 
 Usage
 -----
-# Single-call latency (no Isaac Sim):
-    python benchmark_throughput.py --base-url http://localhost:8000/v1 \
-        --model Qwen/Qwen3-27B --roles controller monitor curator
+# Single-call latency (HF backend, default):
+    python benchmark_throughput.py --roles controller monitor curator
 
-# Concurrent-request scaling:
-    python benchmark_throughput.py --base-url http://localhost:8000/v1 \
-        --model Qwen/Qwen3-27B --batch-sizes 1 2 4 8 16
+# Single-call latency (OpenAI-compatible API):
+    python benchmark_throughput.py --backend openai --base-url http://localhost:8000/v1 \
+        --model Qwen/Qwen3.6-27B --roles controller monitor curator
 
-# Full step measurement (requires Isaac Sim):
-    python benchmark_throughput.py --base-url http://localhost:8000/v1 \
-        --model Qwen/Qwen3-27B --measure-step \
-        --sim-config configs/Dingo_simulation.yaml
+# Concurrent-request scaling (openai backend only):
+    python benchmark_throughput.py --backend openai --base-url http://localhost:8000/v1 \
+        --model Qwen/Qwen3.6-27B --batch-sizes 1 2 4 8 16
+
+# Full step measurement:
+    python benchmark_throughput.py --measure-step
 
 # Memory snapshot:
     python benchmark_throughput.py --memory-only
@@ -124,22 +125,41 @@ ROLE_PROMPTS: dict[str, dict[str, str]] = {
     },
 }
 
+# Representative max_new_tokens per role (matches real pipeline usage).
+# Without a cap the model can ramble to 8192 tokens which is unrealistic.
+ROLE_MAX_TOKENS: dict[str, int] = {
+    "controller": 512,   # <think> + <result> block
+    "monitor": 256,      # short scene description
+    "curator": 256,      # JSON registry delta
+}
+
 
 # ---- helpers ----------------------------------------------------------------
 
 
-def _make_dummy_image(width: int = 1280, height: int = 720) -> str:
-    """Create a small grey PNG encoded as a base64 data-URI."""
+def _make_dummy_image(width: int = 1280, height: int = 720) -> "Image.Image | str":
+    """Create a small grey image.
+
+    Returns a PIL Image for the HF backend or a base64 data-URI string for
+    the OpenAI backend, depending on the caller's needs.
+    """
     if Image is None:
         return ""
-    img = Image.new("RGB", (width, height), color=(128, 128, 128))
+    return Image.new("RGB", (width, height), color=(128, 128, 128))
+
+
+def _image_to_data_uri(img: "Image.Image") -> str:
+    """Encode a PIL Image as a base64 data-URI string."""
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{b64}"
 
 
-def _call_chat(
+# ---- OpenAI backend --------------------------------------------------------
+
+
+def _call_openai(
     client: "openai.OpenAI",
     model: str,
     system_prompt: str,
@@ -185,10 +205,67 @@ def _call_chat(
     }
 
 
-def _gpu_memory_snapshot() -> list[dict[str, Any]]:
-    """Return per-GPU memory info via nvidia-smi (no torch dependency)."""
+# ---- HF Transformers backend -----------------------------------------------
+
+
+def _call_hf(
+    pipeline: Any,
+    system_prompt: str,
+    user_prompt: str,
+    image: "Image.Image | None" = None,
+    max_tokens: int = 8192,
+) -> dict[str, Any]:
+    """Call the HF Transformers backbone directly and return timing + token data."""
+    # Reset with the system prompt and no history accumulation
+    pipeline.reset(system_prompt=system_prompt, use_history=False)
+
+    # Build the message payload manually and call _send_payload for token counts
+    from copy import copy
+    payload = list(pipeline._history)
+    user_content: list[dict[str, Any]] = []
+    if image is not None:
+        user_content.append({"type": "image", "image": image})
+    user_content.append({"type": "text", "text": user_prompt})
+    payload.append({"role": "user", "content": user_content})
+
+    t0 = time.monotonic()
+    with pipeline._lock:
+        result = pipeline._send_payload(
+            payload,
+            max_new_tokens=max_tokens,
+            prefill=True,
+            return_token_counts=True,
+        )
+    elapsed = time.monotonic() - t0
+
+    decoded, prompt_tokens, completion_tokens = result
+
+    return {
+        "elapsed_s": round(elapsed, 4),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "tokens_per_second": (
+            round(completion_tokens / elapsed, 1) if elapsed > 0 else 0.0
+        ),
+        "finish_reason": "stop",
+    }
+
+
+# ---- GPU / memory snapshot --------------------------------------------------
+
+
+def _gpu_memory_snapshot() -> dict[str, Any]:
+    """Return memory info, with fallbacks for unified-memory systems.
+
+    On the DGX Spark (GB10, unified memory), nvidia-smi reports [N/A] for
+    memory fields.  We fall back to torch.cuda and /proc/meminfo.
+    """
     import subprocess
 
+    result: dict[str, Any] = {"nvidia_smi": [], "torch_cuda": None, "system": None}
+
+    # 1. nvidia-smi (may report [N/A] on unified memory)
     try:
         out = subprocess.check_output(
             [
@@ -200,59 +277,123 @@ def _gpu_memory_snapshot() -> list[dict[str, Any]]:
             text=True,
             timeout=5,
         )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return []
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 7:
+                def _safe_int(s: str) -> int | None:
+                    try:
+                        return int(s)
+                    except (ValueError, TypeError):
+                        return None
 
-    gpus = []
-    for line in out.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 7:
-            gpus.append(
-                {
-                    "index": int(parts[0]),
-                    "name": parts[1],
-                    "memory_total_MiB": int(parts[2]),
-                    "memory_used_MiB": int(parts[3]),
-                    "memory_free_MiB": int(parts[4]),
-                    "gpu_util_pct": int(parts[5]),
-                    "temperature_C": int(parts[6]),
-                }
-            )
-    return gpus
+                result["nvidia_smi"].append(
+                    {
+                        "index": _safe_int(parts[0]),
+                        "name": parts[1],
+                        "memory_total_MiB": _safe_int(parts[2]),
+                        "memory_used_MiB": _safe_int(parts[3]),
+                        "memory_free_MiB": _safe_int(parts[4]),
+                        "gpu_util_pct": _safe_int(parts[5]),
+                        "temperature_C": _safe_int(parts[6]),
+                    }
+                )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        pass
+
+    # 2. torch.cuda memory (works on unified memory systems)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            result["torch_cuda"] = {
+                "memory_allocated_MiB": round(
+                    torch.cuda.memory_allocated() / (1024 * 1024), 1
+                ),
+                "memory_reserved_MiB": round(
+                    torch.cuda.memory_reserved() / (1024 * 1024), 1
+                ),
+                "max_memory_allocated_MiB": round(
+                    torch.cuda.max_memory_allocated() / (1024 * 1024), 1
+                ),
+                "max_memory_reserved_MiB": round(
+                    torch.cuda.max_memory_reserved() / (1024 * 1024), 1
+                ),
+            }
+    except ImportError:
+        pass
+
+    # 3. System memory via /proc/meminfo
+    try:
+        with open("/proc/meminfo") as f:
+            meminfo = {}
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(":")
+                    meminfo[key] = int(parts[1])  # kB
+            result["system"] = {
+                "total_MiB": round(meminfo.get("MemTotal", 0) / 1024, 0),
+                "available_MiB": round(meminfo.get("MemAvailable", 0) / 1024, 0),
+                "used_MiB": round(
+                    (meminfo.get("MemTotal", 0) - meminfo.get("MemAvailable", 0))
+                    / 1024,
+                    0,
+                ),
+            }
+    except (FileNotFoundError, ValueError):
+        pass
+
+    return result
 
 
 # ---- benchmark routines ----------------------------------------------------
 
 
 def benchmark_single_role(
-    client: "openai.OpenAI",
-    model: str,
     role: str,
     n_repeats: int = 5,
     use_image: bool = False,
+    backend: str = "hf",
+    pipeline: Any = None,
+    client: Any = None,
+    model: str = "",
 ) -> dict[str, Any]:
     """Measure latency and token counts for one role over n_repeats calls."""
-    # resolve prompts
     system_fn = globals()[ROLE_PROMPTS[role]["system"]]
     user_fn = globals()[ROLE_PROMPTS[role]["user"]]
     system_prompt = system_fn()
     user_prompt = user_fn()
 
+    max_tokens = ROLE_MAX_TOKENS.get(role, 512)
+
+    image = None
     image_uri = ""
     if use_image and role == "monitor":
-        image_uri = _make_dummy_image()
+        img = _make_dummy_image()
+        if backend == "hf":
+            image = img
+        elif isinstance(img, str):
+            image_uri = img
+        else:
+            image_uri = _image_to_data_uri(img)
 
     results = []
     for i in range(n_repeats):
-        r = _call_chat(
-            client, model, system_prompt, user_prompt, image_uri=image_uri
-        )
+        if backend == "hf":
+            r = _call_hf(
+                pipeline, system_prompt, user_prompt,
+                image=image, max_tokens=max_tokens,
+            )
+        else:
+            r = _call_openai(
+                client, model, system_prompt, user_prompt,
+                image_uri=image_uri, max_tokens=max_tokens,
+            )
         r["repeat"] = i
         results.append(r)
         print(
             f"  {role} call {i+1}/{n_repeats}: "
             f"{r['elapsed_s']:.2f}s, "
-            f"{r['completion_tokens']} completion tokens, "
+            f"{r['prompt_tokens']} prompt / {r['completion_tokens']} completion tokens, "
             f"{r['tokens_per_second']:.0f} tok/s",
             flush=True,
         )
@@ -265,6 +406,7 @@ def benchmark_single_role(
         "role": role,
         "n_repeats": n_repeats,
         "use_image": use_image,
+        "backend": backend,
         "latency_mean_s": round(statistics.mean(elapsed_vals), 3),
         "latency_std_s": round(statistics.stdev(elapsed_vals), 3) if len(elapsed_vals) > 1 else 0.0,
         "latency_median_s": round(statistics.median(elapsed_vals), 3),
@@ -282,7 +424,7 @@ def benchmark_concurrent(
     batch_sizes: list[int],
     n_repeats: int = 3,
 ) -> list[dict[str, Any]]:
-    """Measure throughput scaling with concurrent requests."""
+    """Measure throughput scaling with concurrent requests (openai backend only)."""
     system_fn = globals()[ROLE_PROMPTS[role]["system"]]
     user_fn = globals()[ROLE_PROMPTS[role]["user"]]
     system_prompt = system_fn()
@@ -296,7 +438,7 @@ def benchmark_concurrent(
             with concurrent.futures.ThreadPoolExecutor(max_workers=bs) as pool:
                 futures = [
                     pool.submit(
-                        _call_chat, client, model, system_prompt, user_prompt
+                        _call_openai, client, model, system_prompt, user_prompt
                     )
                     for _ in range(bs)
                 ]
@@ -344,53 +486,67 @@ def benchmark_concurrent(
 
 
 def benchmark_full_step(
-    client: "openai.OpenAI",
-    model: str,
     n_repeats: int = 3,
+    backend: str = "hf",
+    pipeline: Any = None,
+    client: Any = None,
+    model: str = "",
 ) -> dict[str, Any]:
     """Measure a full Controller+Monitor+Curator step (no sim)."""
+
+    def _call(
+        system_prompt: str, user_prompt: str, max_tokens: int = 512,
+        image: "Image.Image | None" = None,
+    ) -> dict[str, Any]:
+        if backend == "hf":
+            return _call_hf(
+                pipeline, system_prompt, user_prompt,
+                image=image, max_tokens=max_tokens,
+            )
+        else:
+            return _call_openai(
+                client, model, system_prompt, user_prompt,
+                max_tokens=max_tokens,
+            )
+
+    # Dummy image for the monitor call
+    monitor_image = _make_dummy_image() if backend == "hf" else None
+
     results = []
     for rep in range(n_repeats):
         timings: dict[str, float] = {}
 
         # 1. Controller generates visual query
         t0 = time.monotonic()
-        ctrl_sys = _controller_system_prompt()
-        ctrl_q = _call_chat(
-            client,
-            model,
-            ctrl_sys,
+        ctrl_q = _call(
+            _controller_system_prompt(),
             "Based on your task, generate a visual query for the monitors.",
+            max_tokens=ROLE_MAX_TOKENS["controller"],
         )
         timings["controller_query_s"] = time.monotonic() - t0
 
-        # 2. Monitor describes the scene
+        # 2. Monitor describes the scene (with image)
         t0 = time.monotonic()
-        mon_r = _call_chat(
-            client,
-            model,
-            _monitor_system_prompt(),
-            _monitor_user_prompt(),
+        mon_r = _call(
+            _monitor_system_prompt(), _monitor_user_prompt(),
+            max_tokens=ROLE_MAX_TOKENS["monitor"],
+            image=monitor_image,
         )
         timings["monitor_s"] = time.monotonic() - t0
 
         # 3. Controller reasons and picks action
         t0 = time.monotonic()
-        ctrl_r = _call_chat(
-            client,
-            model,
-            ctrl_sys,
-            _controller_user_prompt(),
+        ctrl_r = _call(
+            _controller_system_prompt(), _controller_user_prompt(),
+            max_tokens=ROLE_MAX_TOKENS["controller"],
         )
         timings["controller_action_s"] = time.monotonic() - t0
 
         # 4. Curator updates memory
         t0 = time.monotonic()
-        cur_r = _call_chat(
-            client,
-            model,
-            _curator_system_prompt(),
-            _curator_user_prompt(),
+        cur_r = _call(
+            _curator_system_prompt(), _curator_user_prompt(),
+            max_tokens=ROLE_MAX_TOKENS["curator"],
         )
         timings["curator_s"] = time.monotonic() - t0
 
@@ -420,6 +576,7 @@ def benchmark_full_step(
     step_totals = [r["timings"]["step_total_s"] for r in results]
     return {
         "n_repeats": n_repeats,
+        "backend": backend,
         "step_time_mean_s": round(statistics.mean(step_totals), 3),
         "step_time_std_s": round(statistics.stdev(step_totals), 3) if len(step_totals) > 1 else 0.0,
         "raw": results,
@@ -434,19 +591,26 @@ def main() -> None:
         description="R0 throughput pilot for RACAS on DGX Spark"
     )
     parser.add_argument(
+        "--backend",
+        choices=["hf", "openai"],
+        default="hf",
+        help="Backend to use: 'hf' for HuggingFace Transformers (default), "
+        "'openai' for OpenAI-compatible API",
+    )
+    parser.add_argument(
         "--base-url",
         default="http://localhost:8000/v1",
-        help="OpenAI-compatible API base URL (default: %(default)s)",
+        help="OpenAI-compatible API base URL (openai backend only, default: %(default)s)",
     )
     parser.add_argument(
         "--api-key",
         default=os.environ.get("OPENAI_API_KEY", "EMPTY"),
-        help="API key (default: $OPENAI_API_KEY or 'EMPTY' for local servers)",
+        help="API key (openai backend only, default: $OPENAI_API_KEY or 'EMPTY')",
     )
     parser.add_argument(
         "--model",
-        default="Qwen/Qwen3-27B",
-        help="Model name as served by the backend (default: %(default)s)",
+        default="Qwen/Qwen3.6-27B",
+        help="Model name (default: %(default)s)",
     )
     parser.add_argument(
         "--roles",
@@ -466,7 +630,7 @@ def main() -> None:
         nargs="+",
         type=int,
         default=None,
-        help="Concurrent batch sizes to test (e.g. 1 2 4 8 16)",
+        help="Concurrent batch sizes to test (openai backend only, e.g. 1 2 4 8 16)",
     )
     parser.add_argument(
         "--measure-step",
@@ -476,12 +640,19 @@ def main() -> None:
     parser.add_argument(
         "--memory-only",
         action="store_true",
-        help="Only report GPU memory snapshot (no API calls)",
+        help="Only report memory snapshot (no inference calls)",
     )
     parser.add_argument(
         "--use-image",
         action="store_true",
-        help="Include a dummy image in monitor calls",
+        default=True,
+        help="Include a dummy image in monitor calls (default: True)",
+    )
+    parser.add_argument(
+        "--no-image",
+        dest="use_image",
+        action="store_false",
+        help="Skip dummy image in monitor calls",
     )
     parser.add_argument(
         "--output",
@@ -494,77 +665,162 @@ def main() -> None:
 
     def _write(record: dict[str, Any]) -> None:
         with open(out_path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+            f.write(json.dumps(record, default=str) + "\n")
 
-    # GPU memory snapshot (always)
-    print("=== GPU memory snapshot ===", flush=True)
-    gpus = _gpu_memory_snapshot()
-    if gpus:
-        for g in gpus:
+    # Memory snapshot (always)
+    print("=== Memory snapshot ===", flush=True)
+    mem = _gpu_memory_snapshot()
+
+    # Print nvidia-smi info
+    if mem["nvidia_smi"]:
+        for g in mem["nvidia_smi"]:
+            used = g["memory_used_MiB"]
+            total = g["memory_total_MiB"]
+            used_str = f"{used}" if used is not None else "N/A"
+            total_str = f"{total}" if total is not None else "N/A"
+            util = g["gpu_util_pct"]
+            util_str = f"{util}%" if util is not None else "N/A"
+            temp = g["temperature_C"]
+            temp_str = f"{temp}C" if temp is not None else "N/A"
             print(
                 f"  GPU {g['index']} ({g['name']}): "
-                f"{g['memory_used_MiB']}/{g['memory_total_MiB']} MiB used, "
-                f"{g['gpu_util_pct']}% util, {g['temperature_C']}C",
+                f"{used_str}/{total_str} MiB, "
+                f"{util_str} util, {temp_str}",
                 flush=True,
             )
     else:
         print("  (nvidia-smi not available)", flush=True)
-    _write({"type": "gpu_memory", "gpus": gpus, "timestamp": time.time()})
+
+    # Print torch.cuda info
+    if mem["torch_cuda"]:
+        tc = mem["torch_cuda"]
+        print(
+            f"  torch.cuda: allocated={tc['memory_allocated_MiB']:.0f} MiB, "
+            f"reserved={tc['memory_reserved_MiB']:.0f} MiB",
+            flush=True,
+        )
+
+    # Print system memory
+    if mem["system"]:
+        sm = mem["system"]
+        print(
+            f"  System: {sm['used_MiB']:.0f}/{sm['total_MiB']:.0f} MiB used, "
+            f"{sm['available_MiB']:.0f} MiB available",
+            flush=True,
+        )
+
+    _write({"type": "memory_snapshot", "memory": mem, "timestamp": time.time()})
 
     if args.memory_only:
         print(f"Results written to {out_path}")
         return
 
-    if openai is None:
-        print("ERROR: openai package not installed", file=sys.stderr)
-        sys.exit(1)
+    # Load model or create client
+    pipeline = None
+    client = None
 
-    client = openai.OpenAI(
-        base_url=args.base_url,
-        api_key=args.api_key,
-        timeout=300.0,
-        max_retries=2,
-    )
+    if args.backend == "hf":
+        print(f"\n=== Loading model via HF Transformers ({args.model}) ===", flush=True)
+        t_load = time.monotonic()
+        from backbone import Qwen27B
+        pipeline = Qwen27B(use_history=False)
+        load_time = time.monotonic() - t_load
+        print(f"  Model loaded in {load_time:.1f}s", flush=True)
 
-    # per-role single-call benchmark
-    print(f"\n=== Single-call latency (model={args.model}) ===", flush=True)
+        # Memory after model load
+        mem_after_load = _gpu_memory_snapshot()
+        _write({
+            "type": "memory_after_model_load",
+            "memory": mem_after_load,
+            "model_load_time_s": round(load_time, 2),
+            "timestamp": time.time(),
+        })
+
+        if mem_after_load["torch_cuda"]:
+            tc = mem_after_load["torch_cuda"]
+            print(
+                f"  After load: torch.cuda allocated={tc['memory_allocated_MiB']:.0f} MiB, "
+                f"reserved={tc['memory_reserved_MiB']:.0f} MiB",
+                flush=True,
+            )
+    else:
+        if openai is None:
+            print("ERROR: openai package not installed", file=sys.stderr)
+            sys.exit(1)
+        client = openai.OpenAI(
+            base_url=args.base_url,
+            api_key=args.api_key,
+            timeout=300.0,
+            max_retries=2,
+        )
+
+    # Per-role single-call benchmark
+    print(f"\n=== Single-call latency (model={args.model}, backend={args.backend}) ===", flush=True)
     for role in args.roles:
         print(f"\n--- {role} ---", flush=True)
         result = benchmark_single_role(
-            client,
-            args.model,
             role,
             n_repeats=args.n_repeats,
             use_image=args.use_image and role == "monitor",
+            backend=args.backend,
+            pipeline=pipeline,
+            client=client,
+            model=args.model,
         )
         _write({"type": "single_role", "model": args.model, **result})
 
-    # concurrent scaling
+    # Concurrent scaling (openai backend only)
     if args.batch_sizes:
-        print(f"\n=== Concurrent scaling (batch sizes: {args.batch_sizes}) ===", flush=True)
-        for role in args.roles:
-            print(f"\n--- {role} ---", flush=True)
-            scaling = benchmark_concurrent(
-                client,
-                args.model,
-                role,
-                batch_sizes=args.batch_sizes,
-                n_repeats=args.n_repeats,
+        if args.backend == "hf":
+            print(
+                "\n=== Concurrent scaling: SKIPPED ===\n"
+                "  HF Transformers model.generate() is single-threaded;\n"
+                "  concurrent calls serialize on the GIL and GPU.\n"
+                "  Use --backend openai with a vLLM/SGLang server for scaling tests.",
+                flush=True,
             )
-            for entry in scaling:
-                _write({"type": "concurrent_scaling", "model": args.model, **entry})
+            _write({
+                "type": "concurrent_scaling_skipped",
+                "reason": "HF backend is single-threaded",
+                "timestamp": time.time(),
+            })
+        else:
+            print(f"\n=== Concurrent scaling (batch sizes: {args.batch_sizes}) ===", flush=True)
+            for role in args.roles:
+                print(f"\n--- {role} ---", flush=True)
+                scaling = benchmark_concurrent(
+                    client,
+                    args.model,
+                    role,
+                    batch_sizes=args.batch_sizes,
+                    n_repeats=args.n_repeats,
+                )
+                for entry in scaling:
+                    _write({"type": "concurrent_scaling", "model": args.model, **entry})
 
-    # full step measurement
+    # Full step measurement
     if args.measure_step:
-        print("\n=== Full step (no sim) ===", flush=True)
+        print(f"\n=== Full step (no sim, backend={args.backend}) ===", flush=True)
         step_result = benchmark_full_step(
-            client, args.model, n_repeats=args.n_repeats
+            n_repeats=args.n_repeats,
+            backend=args.backend,
+            pipeline=pipeline,
+            client=client,
+            model=args.model,
         )
         _write({"type": "full_step", "model": args.model, **step_result})
 
-    # final GPU snapshot
-    gpus_after = _gpu_memory_snapshot()
-    _write({"type": "gpu_memory_after", "gpus": gpus_after, "timestamp": time.time()})
+    # Final memory snapshot
+    mem_after = _gpu_memory_snapshot()
+    _write({"type": "memory_after_benchmark", "memory": mem_after, "timestamp": time.time()})
+
+    if mem_after["torch_cuda"]:
+        tc = mem_after["torch_cuda"]
+        print(
+            f"\n  Peak torch.cuda: max_allocated={tc['max_memory_allocated_MiB']:.0f} MiB, "
+            f"max_reserved={tc['max_memory_reserved_MiB']:.0f} MiB",
+            flush=True,
+        )
 
     print(f"\nResults written to {out_path}")
 

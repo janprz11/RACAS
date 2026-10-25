@@ -421,6 +421,9 @@ class IsaacSimInterface:
         self.action_steps = self.config.get("sim_action_steps", 60)
         self._action_defs = self._build_action_defs()
         self._last_action_magnitude: dict[str, float] | None = None
+        # R5: before/after poses for step-level logging
+        self._last_before_pose: dict | None = None
+        self._last_after_pose: dict | None = None
 
         print(f"Robot graph loaded: {graph_path}", flush=True)
         print(
@@ -483,6 +486,7 @@ class IsaacSimInterface:
         # R10: record pose before action
         gt_before = self.get_ground_truth()
         before_pose = gt_before.get("robot_pose")
+        self._last_before_pose = before_pose
 
         result = self._run_action(
             action_def["var"], action_def["label"], action_def["steps"]
@@ -491,6 +495,7 @@ class IsaacSimInterface:
         # R10: record pose after action and compute physical magnitude
         gt_after = self.get_ground_truth()
         after_pose = gt_after.get("robot_pose")
+        self._last_after_pose = after_pose
         self._last_action_magnitude = self._compute_magnitude(
             before_pose, after_pose, action_def["steps"]
         )

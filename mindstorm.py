@@ -1,6 +1,7 @@
 # -*- coding: ascii -*-
 
 from backbone import (
+    AbstractQwenVLM,
     ChatGPT41,
     ChatGPT55,
     ChatGPT56Sol,
@@ -8,23 +9,43 @@ from backbone import (
     Llama11B_FP8,
     MockLLM,
     MockVLM,
-    OpenAICompatibleVLM,
+    Qwen27B,
 )
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
-from image_upscale import load_model, upscale_image, MODEL_4X, MODEL_2X
+import hashlib
+# lazy import: image_upscale requires numpy, which is not available on all
+# machines.  Only needed when upscale_images=True (Alhakami limb config).
+_image_upscale = None
+
+
+def _ensure_image_upscale():
+    global _image_upscale
+    if _image_upscale is None:
+        import image_upscale as _mod
+        _image_upscale = _mod
+    return _image_upscale
+import dataclasses
 import json
 from landmark_memory import LandmarkMemory, parse_delta_json
 import logging
 import os
+import time
 from parse_robot_description import parse_sdf, format_for_llm
-from PIL import Image, ImageFile
 import re
 from typing import Any
 
-logger = logging.getLogger(__name__)
+# lazy import: PIL requires pillow, which may not be installed on all dev
+# machines.  Only needed when actually processing images at runtime.
+try:
+    from PIL import Image, ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    Image = None  # type: ignore[assignment,misc]
+    ImageFile = None  # type: ignore[assignment,misc]
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+logger = logging.getLogger(__name__)
 
 
 class Mindstorm:
@@ -180,12 +201,47 @@ class Mindstorm:
         # system prompt so the controller can continue its own plans
         self.last_thinking = "(none yet - this is the first step)"
 
+        # R5: curator delta/timing from the most recent background update
+        self._last_curator_delta: dict[str, Any] | None = None
+        self._last_curator_result: str | None = None
+        self._last_curator_start: float | None = None
+        self._last_curator_end: float | None = None
+
         # M4: snapshot initial state for logging; deep-copy so later
         # mutations do not affect the snapshot
         import copy
         self._initial_registry = self.landmark_memory.to_dict()
         self._initial_history = copy.deepcopy(self._action_history)
         self._initial_reasoning = self.last_thinking
+
+        # R3: action-distribution readout
+        r3_cfg = self.config.get("action_readout", {}) or {}
+        self._r3_enabled = r3_cfg.get("enabled", False)
+        self._r3_mode = r3_cfg.get("mode", "single")
+        self._r3_n_samples = r3_cfg.get("n_samples", 8)
+        self._r3_label_permutation = r3_cfg.get("label_permutation", False)
+        self._r3_label_permutation_seed = r3_cfg.get("label_permutation_seed")
+        self._r3_token_map: dict[str, int | None] | None = None
+
+        if self._r3_enabled:
+            if isinstance(self.pipeline, AbstractQwenVLM):
+                from action_readout import check_single_token_actions
+                # Build a representative prefill context for the token check.
+                # The exact byte sequence before the action name matters for
+                # tokenisation boundaries.
+                prefill_ctx = "<think>\nreasoning\n</think>\n<result>"
+                self._r3_token_map = check_single_token_actions(
+                    self.pipeline._processor,
+                    sorted(self._get_valid_actions()),
+                    prefill_ctx,
+                )
+                logger.info("R3: readout enabled (mode=%s)", self._r3_mode)
+            else:
+                logger.warning(
+                    "R3: action readout requires a local VLM backend "
+                    "(got %s); disabling", type(self.pipeline).__name__,
+                )
+                self._r3_enabled = False
 
         # format and set the initial controller system prompt
         system_prompt = self.controller_system_prompt.format(
@@ -209,8 +265,9 @@ class Mindstorm:
         upscale_models = None
         if self.config.get("upscale_images", False):
             cprint("Loading super-resolution models...", color=CYAN)
-            model_4x, processor_4x = load_model(MODEL_4X)
-            model_2x, processor_2x = load_model(MODEL_2X)
+            iu = _ensure_image_upscale()
+            model_4x, processor_4x = iu.load_model(iu.MODEL_4X)
+            model_2x, processor_2x = iu.load_model(iu.MODEL_2X)
             upscale_models = (model_4x, processor_4x, model_2x, processor_2x)
 
         # determine camera names based on interface type
@@ -251,9 +308,8 @@ class Mindstorm:
     def _make_pipeline(model_name: str, config: dict[str, Any]) -> Any:
         """R2: instantiate a model pipeline by name.
 
-        Supports named models from the registry (ChatGPT56Sol, Llama11B, ...),
-        the mock backends (MockLLM, MockVLM), and OpenAI-compatible local
-        servers (when model_name starts with "local/").
+        Supports named models from the registry (ChatGPT56Sol, Llama11B,
+        Qwen27B, ...) and the mock backends (MockLLM, MockVLM).
         """
         available_models: dict[str, type] = {
             "ChatGPT": ChatGPT41,
@@ -261,24 +317,15 @@ class Mindstorm:
             "ChatGPT56Sol": ChatGPT56Sol,
             "Llama11B": Llama11B,
             "Llama11B_FP8": Llama11B_FP8,
+            "Qwen27B": Qwen27B,
             "MockLLM": MockLLM,
             "MockVLM": MockVLM,
         }
 
-        # "local/<model-name>" routes through the OpenAI-compatible backend
-        if model_name.startswith("local/"):
-            server_cfg = config.get("local_server", {}) or {}
-            return OpenAICompatibleVLM(
-                base_url=server_cfg.get("base_url", "http://localhost:8000/v1"),
-                model_name=model_name[len("local/"):],
-                api_key=server_cfg.get("api_key", "EMPTY"),
-                use_history=False,
-            )
-
         if model_name not in available_models:
             raise ValueError(
                 f"Unknown model: {model_name!r}. "
-                f"Options: {sorted(available_models)} or 'local/<model-name>'"
+                f"Options: {sorted(available_models)}"
             )
         return available_models[model_name](use_history=False)
 
@@ -360,7 +407,9 @@ class Mindstorm:
         )
         cprint(f"Monitor responses: {monitor_responses_str}\n", color=CYAN)
 
-        full_response = self.pipeline(response_prompt, max_new_tokens=8192)
+        full_response = self.pipeline(
+            response_prompt, max_new_tokens=8192, prefill=True,
+        )
         thinking_content = self._extract_thinking_content(full_response)
         if thinking_content:
             self.last_thinking = thinking_content
@@ -371,6 +420,36 @@ class Mindstorm:
         if thinking_content:
             cprint(f"Controller reasoning: {thinking_content}", color=YELLOW)
         cprint(f"Controller response: {response} (parse: {parse_status})", color=YELLOW)
+
+        # R3: action-distribution readout (purely observational)
+        action_distribution_result = None
+        if self._r3_enabled and self._r3_token_map is not None:
+            from action_readout import readout as _readout
+            # Payload for the readout = everything up to the assistant
+            # response (the last history entry is the assistant message
+            # that pipeline.__call__ just appended).
+            readout_payload = list(self.pipeline.history[:-1])
+            # Optional label permutation
+            label_perm = None
+            if self._r3_label_permutation:
+                import random as _rng
+                names = sorted(self._get_valid_actions())
+                r = _rng.Random(self._r3_label_permutation_seed)
+                label_perm = list(names)
+                r.shuffle(label_perm)
+            action_distribution_result = _readout(
+                vlm=self.pipeline,
+                payload=readout_payload,
+                action_names=sorted(self._get_valid_actions()),
+                token_map=self._r3_token_map,
+                mode=self._r3_mode,
+                n_samples=self._r3_n_samples,
+                existing_reasoning=thinking_content,
+                label_permutation=label_perm,
+            )
+            logger.info(
+                "R3: distribution = %s", action_distribution_result.mean_probabilities,
+            )
 
         # append interaction to history and increment the react step
         current_item = (
@@ -400,6 +479,22 @@ class Mindstorm:
             "registry_version": registry_version_used,
             # may lag one step behind while the background update runs
             "environment_memory": self.environment_memory,
+            # R5: raw controller output for full logging
+            "full_response": full_response,
+            # R5: hash of the system prompt used this step for
+            # completeness verification
+            "system_prompt_hash": hashlib.sha256(
+                updated_system_prompt.encode("utf-8")
+            ).hexdigest(),
+            # R3: action distribution readout
+            "action_distribution": (
+                action_distribution_result.mean_probabilities
+                if action_distribution_result else None
+            ),
+            "action_distribution_detail": (
+                dataclasses.asdict(action_distribution_result)
+                if action_distribution_result else None
+            ),
         }
 
         return response
@@ -539,6 +634,7 @@ class Mindstorm:
         # runs on the memory worker thread; sole writer of environment_memory.
         # a failed or unparseable curation keeps the previous state instead of
         # killing the run
+        self._last_curator_start = time.time()
         try:
             input_prompt = self.memory_update_prompt.format(
                 current_step=step,
@@ -553,7 +649,11 @@ class Mindstorm:
                     f"state. Response started with: {response[:200]!r}",
                     color=MAGENTA,
                 )
+                self._last_curator_end = time.time()
                 return
+            # R5: surface the delta for step-level logging
+            self._last_curator_delta = delta
+            self._last_curator_result = response
             self.landmark_memory.apply_delta(delta, step)
             self._registry_version += 1
             self.environment_memory = self.landmark_memory.render(step)
@@ -569,6 +669,8 @@ class Mindstorm:
                 f"Memory update failed; keeping previous memory: {e}",
                 color=MAGENTA,
             )
+        finally:
+            self._last_curator_end = time.time()
 
     def _save_memory(self) -> None:
         # atomic write (temp file + rename) so a crash mid-write can never
@@ -660,7 +762,7 @@ class Mindstorm:
         if result and self._action_history:
             self._action_history[-1]["result"] = str(result)
 
-    def set_simulation_images(self, images: dict[str, Image.Image]) -> None:
+    def set_simulation_images(self, images: dict[str, Any]) -> None:
         self.simulation_images = images
 
     def update_memory_with_event(self, event_info: dict[str, Any]) -> None:
@@ -731,7 +833,7 @@ class Monitor:
     def __call__(
         self,
         prompt: str | None = None,
-        image: Image.Image | None = None,
+        image: Any | None = None,
         n_runs: int = 3,
     ) -> str:
         if image is not None:
@@ -742,7 +844,7 @@ class Monitor:
         image_for_vlm = self.current_image
         if self.upscale_models is not None and image_for_vlm is not None:
             model_4x, processor_4x, model_2x, processor_2x = self.upscale_models
-            image_for_vlm = upscale_image(
+            image_for_vlm = _ensure_image_upscale().upscale_image(
                 image_for_vlm,
                 model_4x,
                 processor_4x,
