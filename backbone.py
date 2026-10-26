@@ -382,6 +382,31 @@ class AbstractLocalVLM(AbstractVLM):
             f"{type(self).__name__} does not support logit extraction"
         )
 
+    def _send_payload_batch(
+        self,
+        payloads: list[list[dict[str, Any]]],
+        max_new_tokens: int = 256,
+        prefill: bool = False,
+        return_token_counts: bool = False,
+    ) -> list:
+        """Process multiple payloads sequentially.
+
+        R11a batch API.  The default implementation loops over payloads
+        one at a time.  A future vLLM/SGLang backend can override this
+        with true parallel processing.
+        """
+        results = []
+        for payload in payloads:
+            with self._lock:
+                r = self._send_payload(
+                    payload,
+                    max_new_tokens=max_new_tokens,
+                    prefill=prefill,
+                    return_token_counts=return_token_counts,
+                )
+            results.append(r)
+        return results
+
     def clone(self) -> "AbstractLocalVLM":
         rv = type(self)(
             system_prompt=self._system_prompt,

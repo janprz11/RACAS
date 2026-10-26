@@ -99,6 +99,14 @@ class Mindstorm:
         # check self.use_memory (e.g. _update_memory, _save_memory)
         self.use_memory = self.use_registry
 
+        # R16: ablation switches
+        self.use_reasoning = self.config.get("use_reasoning", True)
+        self._max_reasoning_tokens = self.config.get("max_reasoning_tokens")
+        self._action_history_k = self.config.get("action_history_k")
+        self.use_full_history = self.config.get("use_full_history", False)
+        # full interaction log for use_full_history mode
+        self._interaction_log: list[dict[str, Any]] = []
+
         # set up the memory curator pipeline if configured
         if self.use_registry and "memory_curator_prompt_file" in self.config:
             with open(self.config["memory_curator_prompt_file"], "r") as infile:
@@ -352,10 +360,16 @@ class Mindstorm:
         logger.debug("Step %d: previous_reasoning = %r", self.react_step, previous_reasoning)
 
         # rebuild the system prompt with current memory and context
+        # R16: use_full_history replaces the registry with the full
+        # interaction log (monitor responses + actions per step)
+        if self.use_full_history:
+            env_memory_for_prompt = self._render_full_history()
+        else:
+            env_memory_for_prompt = self.environment_memory
         updated_system_prompt = self.controller_system_prompt.format(
             robot_description=self.robot_description,
             tools_definition=self.tools_definition,
-            environment_memory=self.environment_memory,
+            environment_memory=env_memory_for_prompt,
             robot_position=self.robot_position_str,
             react_history=self._history_for_prompt(),
             previous_reasoning=previous_reasoning,
@@ -407,12 +421,27 @@ class Mindstorm:
         )
         cprint(f"Monitor responses: {monitor_responses_str}\n", color=CYAN)
 
+        # R16: use_reasoning controls whether the controller generates a
+        # <think> block; when off, prefill is disabled and no reasoning
+        # is extracted
         full_response = self.pipeline(
-            response_prompt, max_new_tokens=8192, prefill=True,
+            response_prompt, max_new_tokens=8192,
+            prefill=self.use_reasoning,
         )
-        thinking_content = self._extract_thinking_content(full_response)
+        thinking_content = None
+        if self.use_reasoning:
+            thinking_content = self._extract_thinking_content(full_response)
+        # R16: store full reasoning for logging before any cap
+        full_thinking_content = thinking_content
         if thinking_content:
+            # R16: reasoning-length cap (only affects next-step injection)
+            if self._max_reasoning_tokens is not None:
+                max_chars = self._max_reasoning_tokens * 4
+                if len(thinking_content) > max_chars:
+                    thinking_content = thinking_content[:max_chars] + "..."
             self.last_thinking = thinking_content
+        elif not self.use_reasoning:
+            self.last_thinking = "(reasoning disabled)"
 
         # M7: extract and validate the command from <result> tags
         response, parse_status = self._parse_action(full_response)
@@ -463,6 +492,14 @@ class Mindstorm:
             {"step": self.react_step, "command": response, "result": None}
         )
 
+        # R16: record full interaction for use_full_history mode
+        if self.use_full_history:
+            self._interaction_log.append({
+                "step": self.react_step,
+                "monitor_responses": monitor_responses_str,
+                "action": response,
+            })
+
         # queued in the background; joined at the start of the next call
         self._update_memory(current_item)
 
@@ -470,7 +507,7 @@ class Mindstorm:
             "query": query,
             "monitor_prompt": monitor_prompt,
             "monitor_responses": monitor_responses,
-            "thinking_content": thinking_content,
+            "thinking_content": full_thinking_content,
             "command": response,
             "parse_status": parse_status,
             # M2: the previous reasoning that was injected this step
@@ -611,17 +648,37 @@ class Mindstorm:
         formatted_prompt = parser_prompt.format(description=detailed_description)
         return pipeline(formatted_prompt, max_new_tokens=2048)
 
+    def _render_full_history(self) -> str:
+        """R16: render full interaction history (monitors + actions) for
+        use as environment context instead of the landmark registry."""
+        if not self._interaction_log:
+            return "No interactions recorded yet."
+        lines = []
+        for entry in self._interaction_log:
+            lines.append(f"Step {entry['step']}:")
+            lines.append(f"  Observations: {entry['monitor_responses']}")
+            lines.append(f"  Action: {entry['action']}")
+        return "\n".join(lines) + "\n"
+
     def _history_for_prompt(self) -> str:
         # M3: the controller only receives the operation log when
         # use_action_history is on; the history is still tracked
         # internally either way so the run logs stay complete
         if not self.use_action_history:
             return "History disabled."
-        return self._render_react_history()
+        # R16: optionally truncate to last k entries
+        k = self._action_history_k
+        if k is not None:
+            entries = self._action_history[-k:]
+        else:
+            entries = self._action_history
+        return self._render_react_history(entries)
 
-    def _render_react_history(self) -> str:
+    def _render_react_history(self, entries: list | None = None) -> str:
+        if entries is None:
+            entries = self._action_history
         lines = list()
-        for entry in self._action_history:
+        for entry in entries:
             if entry.get("new_run"):
                 lines.append("--- new run started ---")
             line = f"{entry['step']}. {entry['command']}"
@@ -744,6 +801,9 @@ class Mindstorm:
             self.last_thinking = "(none yet - this is the first step)"
 
         self.react_step = step
+
+        # R16: clear interaction log for new episode
+        self._interaction_log = []
 
         # re-snapshot initial state for M4 logging
         self._initial_registry = self.landmark_memory.to_dict()

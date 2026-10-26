@@ -263,5 +263,177 @@ class TestStrictParsing(unittest.TestCase):
         self.assertEqual(len(actions), 4)
 
 
+# ---------------------------------------------------------------------------
+# R16: Ablation switches
+# ---------------------------------------------------------------------------
+
+class TestActionHistoryTruncation(unittest.TestCase):
+
+    def test_no_truncation_by_default(self):
+        ms = _make_mindstorm()
+        # add several history entries
+        for i in range(10):
+            ms._action_history.append(
+                {"step": i + 1, "command": f"action_{i}", "result": None}
+            )
+        prompt = ms._history_for_prompt()
+        self.assertIn("action_9", prompt)
+        self.assertIn("action_0", prompt)
+
+    def test_truncation_to_k(self):
+        ms = _make_mindstorm(config_overrides={"action_history_k": 3})
+        # add 10 entries (plus the initial reset entry)
+        for i in range(10):
+            ms._action_history.append(
+                {"step": i + 1, "command": f"action_{i}", "result": None}
+            )
+        prompt = ms._history_for_prompt()
+        # should contain only the last 3 entries
+        self.assertIn("action_9", prompt)
+        self.assertIn("action_8", prompt)
+        self.assertIn("action_7", prompt)
+        # should NOT contain earlier entries
+        self.assertNotIn("action_0", prompt)
+        self.assertNotIn("action_5", prompt)
+
+    def test_render_still_shows_full_for_logging(self):
+        """_render_react_history() with no args still shows full history."""
+        ms = _make_mindstorm(config_overrides={"action_history_k": 2})
+        for i in range(5):
+            ms._action_history.append(
+                {"step": i + 1, "command": f"action_{i}", "result": None}
+            )
+        full = ms._render_react_history()
+        self.assertIn("action_0", full)
+        self.assertIn("action_4", full)
+
+
+class TestUseReasoning(unittest.TestCase):
+
+    def test_reasoning_enabled_default(self):
+        responses = [
+            "What do you see?",
+            "<think>I should move forward</think>\n<result>move_forward</result>",
+        ]
+        ms = _make_mindstorm(responses=responses)
+        ms()
+        self.assertEqual(
+            ms.last_interaction["thinking_content"], "I should move forward"
+        )
+
+    def test_reasoning_disabled(self):
+        responses = [
+            "What do you see?",
+            # without prefill, model generates directly (no <think> tags)
+            "<result>move_forward</result>",
+        ]
+        ms = _make_mindstorm(
+            config_overrides={
+                "use_reasoning": False,
+            },
+            responses=responses,
+        )
+        ms()
+        # no thinking content extracted
+        self.assertIsNone(ms.last_interaction["thinking_content"])
+        # last_thinking set to placeholder
+        self.assertEqual(ms.last_thinking, "(reasoning disabled)")
+
+    def test_reasoning_disabled_flag_stored(self):
+        ms = _make_mindstorm(config_overrides={"use_reasoning": False})
+        self.assertFalse(ms.use_reasoning)
+
+
+class TestMaxReasoningTokens(unittest.TestCase):
+
+    def test_no_cap_by_default(self):
+        long_reasoning = "A" * 10000
+        responses = [
+            "What do you see?",
+            f"<think>{long_reasoning}</think>\n<result>move_forward</result>",
+        ]
+        ms = _make_mindstorm(responses=responses)
+        ms()
+        self.assertEqual(ms.last_thinking, long_reasoning)
+
+    def test_cap_applied(self):
+        long_reasoning = "A" * 10000
+        responses = [
+            "What do you see?",
+            f"<think>{long_reasoning}</think>\n<result>move_forward</result>",
+        ]
+        # cap at 100 tokens ~= 400 chars
+        ms = _make_mindstorm(
+            config_overrides={"max_reasoning_tokens": 100},
+            responses=responses,
+        )
+        ms()
+        # last_thinking should be truncated
+        self.assertLessEqual(len(ms.last_thinking), 403)  # 400 + "..."
+        self.assertTrue(ms.last_thinking.endswith("..."))
+
+    def test_full_reasoning_still_logged(self):
+        long_reasoning = "B" * 10000
+        responses = [
+            "What do you see?",
+            f"<think>{long_reasoning}</think>\n<result>move_forward</result>",
+        ]
+        ms = _make_mindstorm(
+            config_overrides={"max_reasoning_tokens": 100},
+            responses=responses,
+        )
+        ms()
+        # last_interaction stores the FULL uncapped reasoning
+        self.assertEqual(
+            ms.last_interaction["thinking_content"], long_reasoning
+        )
+
+
+class TestUseFullHistory(unittest.TestCase):
+
+    def test_disabled_by_default(self):
+        ms = _make_mindstorm()
+        self.assertFalse(ms.use_full_history)
+
+    def test_interaction_log_populated(self):
+        responses = [
+            "What do you see?",
+            "<think>reasoning</think>\n<result>move_forward</result>",
+        ]
+        ms = _make_mindstorm(
+            config_overrides={"use_full_history": True},
+            responses=responses,
+        )
+        ms()
+        self.assertEqual(len(ms._interaction_log), 1)
+        self.assertEqual(ms._interaction_log[0]["action"], "move_forward")
+
+    def test_render_full_history_empty(self):
+        ms = _make_mindstorm(config_overrides={"use_full_history": True})
+        rendered = ms._render_full_history()
+        self.assertEqual(rendered, "No interactions recorded yet.")
+
+    def test_render_full_history_with_entries(self):
+        ms = _make_mindstorm(config_overrides={"use_full_history": True})
+        ms._interaction_log = [
+            {"step": 1, "monitor_responses": "cam: I see a wall", "action": "rotate_left"},
+            {"step": 2, "monitor_responses": "cam: I see a target", "action": "move_forward"},
+        ]
+        rendered = ms._render_full_history()
+        self.assertIn("Step 1:", rendered)
+        self.assertIn("I see a wall", rendered)
+        self.assertIn("rotate_left", rendered)
+        self.assertIn("Step 2:", rendered)
+        self.assertIn("move_forward", rendered)
+
+    def test_reset_clears_interaction_log(self):
+        ms = _make_mindstorm(config_overrides={"use_full_history": True})
+        ms._interaction_log = [
+            {"step": 1, "monitor_responses": "test", "action": "move_forward"},
+        ]
+        ms.reset_state()
+        self.assertEqual(len(ms._interaction_log), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

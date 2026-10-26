@@ -263,6 +263,39 @@ class Brain:
         self.interface.close()
 
     def run_mindstorm(self) -> None:
+        # R13/R15: mode dispatch -- probe and noise_floor modes bypass
+        # the normal episode loop entirely
+        run_mode = self.config.get("mode", "episode")
+        if run_mode == "probe":
+            from policy_probe import run_probe
+            mindstorm = Mindstorm(self.config)
+            result = run_probe(
+                self.config, mindstorm,
+                interface=self.interface,
+            )
+            cprint(
+                f"R13 probe complete: {result['points_completed']} points, "
+                f"log_dir={result['log_dir']}",
+                color=CYAN, flush=True,
+            )
+            mindstorm.close()
+            return
+        if run_mode == "noise_floor":
+            from noise_floor import run_noise_floor
+            mindstorm = Mindstorm(self.config)
+            result = run_noise_floor(
+                self.config, mindstorm,
+                interface=self.interface,
+            )
+            cprint(
+                f"R15 noise-floor complete: "
+                f"{result['variability'].get('n_repetitions', 0)} reps, "
+                f"log_dir={result['log_dir']}",
+                color=CYAN, flush=True,
+            )
+            mindstorm.close()
+            return
+
         # initialize mindstorm and create per-run log directory
         mindstorm = Mindstorm(self.config)
 

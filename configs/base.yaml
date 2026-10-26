@@ -1,3 +1,6 @@
+# === run mode ===
+mode: "episode"                                   # "episode" (default), "probe" (R13), "noise_floor" (R15)
+
 # === algorithm defaults ===
 algorithm: "mindstorm"                            # algorithm to use; "mindstorm" or "mindstorm_random"
 model: "Qwen27B"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8", "Qwen27B", "MockLLM", "MockVLM"]
@@ -19,6 +22,13 @@ use_action_history: True                           # M3: enable the action histo
 use_previous_reasoning: True                       # M2/M3: inject previous step's <think> reasoning into the next prompt
 persistent_memory: False                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
 clear_action_history: False                       # discard the persisted action history at startup (landmarks are kept); one-shot: run once with clear_action_history=true
+
+# === ablation switches (R16) ===
+use_reasoning: true                               # R16: enable <think> reasoning block in controller output
+max_reasoning_tokens: ~                           # R16: cap on reasoning length injected into next step (null = no cap; approximate: chars ~= tokens*4)
+action_history_k: ~                               # R16: truncate action history in prompt to last k entries (null = full history)
+use_full_history: false                           # R16: replace registry with full interaction history in the controller prompt
+
 log_level: "INFO"                                 # how verbose the logging should be
 log_suffix: ""                                    # appended to the run log dir name (logs/<timestamp><suffix>) and the distance log (distance_log<suffix>.csv)
 api_retry_attempts: 5                             # per-step retries when the model API returns a transient error (5xx, timeout, rate limit)
@@ -100,6 +110,43 @@ action_readout:
     n_samples: 8                                   # reasoning samples for rao_blackwell mode
     label_permutation: false                       # measure label-order bias
     label_permutation_seed: ~                      # null = random; set for reproducibility
+
+# === policy probe (R13) ===
+probe:
+    mode: "sample"                                 # "sample", "grid", "explicit"
+    n_points: 20                                   # number of probe points
+    n_controller_calls: 1                          # N_c: controller calls per point
+    n_monitor_runs: 1                              # N_m: monitor runs per point
+    use_r3_readout: false                          # use R3 readout instead of N_c calls
+    context:                                       # default agent context for all points
+        registry: ~                                # null = empty registry
+        action_history: ~                          # null = default reset entry
+        previous_reasoning: ~                      # null = default
+        step: 0
+    grid:                                          # settings for mode="grid"
+        range_min: 1.0
+        range_max: 5.0
+        range_steps: 5
+        bearing_min: -180.0
+        bearing_max: 180.0
+        bearing_steps: 8
+        target_position: {x: 0.0, y: 0.0, z: 0.0}
+        robot_z: 0.0
+    seed: 42
+    log_dir: ~                                     # null = auto-generate
+
+# === noise-floor runner (R15) ===
+noise_floor:
+    n_repetitions: 10                              # M: number of repetitions
+    freeze_monitors: false                         # reuse monitor descriptions across reps
+    freeze_reasoning: false                        # reuse reasoning across reps
+    use_r3_readout: false                          # use R3 readout
+    source: "sample"                               # "sample", "explicit", "logged"
+    logged_run: ~                                  # path to logged run (for source="logged")
+    logged_step: ~                                 # step to replay (for source="logged")
+    decoding_seeds: ~                              # null = auto-generate from seed
+    seed: 42
+    log_dir: ~                                     # null = auto-generate
 
 # === prompt file defaults ===
 
