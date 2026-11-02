@@ -1,5 +1,7 @@
 # brain installed manually first (only needed for ALhakami et. all Limb)
 # ffmpeg must be installed as a system package (needed for the BlueROV camera stream)
+# isaacsim must be installed separately (pip install isaacsim; needed for Isaac Sim runs)
+# usd-core is only needed for offline batched-scene generation and its tests
 accelerate
 compressed_tensors
 flash_attn==2.6.2
@@ -20,4 +22,5 @@ scipy
 torch>=2.11
 torchvision
 transformers
+usd-core
 websockets

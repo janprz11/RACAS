@@ -1,0 +1,6 @@
+defaults:
+    - Dingo_simulation
+    - _self_
+
+# Local Qwen3.6-27B loaded directly via HuggingFace Transformers
+model: "Qwen27B"

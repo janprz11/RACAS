@@ -11,6 +11,7 @@ from backbone import (
     MockVLM,
     Qwen27B,
 )
+from cache import ComponentFreezer, ContentCache
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -251,6 +252,13 @@ class Mindstorm:
                 )
                 self._r3_enabled = False
 
+        # R14: component freezer for variance attribution
+        self._freezer = ComponentFreezer(config)
+        if self._freezer.any_frozen:
+            frozen = [m for m in ComponentFreezer.MODULES
+                      if self._freezer.should_freeze(m)]
+            logger.info("R14: frozen modules: %s", frozen)
+
         # format and set the initial controller system prompt
         system_prompt = self.controller_system_prompt.format(
             robot_description=self.robot_description,
@@ -399,19 +407,41 @@ class Mindstorm:
 
         monitor_responses = list()
         if active_monitors:
-            max_workers = self.config.get("max_parallel_monitors", len(active_monitors))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [
-                    executor.submit(
-                        monitor,
-                        monitor_prompt,
-                        image=sim_image,
-                        n_runs=self.n_monitor_runs,
+            # R14: check if monitors are frozen
+            monitor_cache_key = ContentCache.make_key({
+                "module": "monitor",
+                "prompt": monitor_prompt,
+                "step": self.react_step,
+            })
+            if self._freezer.should_freeze("monitor"):
+                cached = self._freezer.get_cached("monitor", monitor_cache_key)
+                if cached is not None:
+                    monitor_responses = cached
+                    logger.debug("R14: using frozen monitor output")
+                else:
+                    logger.warning(
+                        "R14: monitor frozen but no cached output for step %d",
+                        self.react_step,
                     )
-                    for _, monitor, sim_image in active_monitors
-                ]
-                for (name, _, _), future in zip(active_monitors, futures):
-                    monitor_responses.append(f"{name}: " + future.result())
+
+            if not monitor_responses:
+                max_workers = self.config.get("max_parallel_monitors", len(active_monitors))
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [
+                        executor.submit(
+                            monitor,
+                            monitor_prompt,
+                            image=sim_image,
+                            n_runs=self.n_monitor_runs,
+                        )
+                        for _, monitor, sim_image in active_monitors
+                    ]
+                    for (name, _, _), future in zip(active_monitors, futures):
+                        monitor_responses.append(f"{name}: " + future.result())
+                # R14: cache monitor output for potential freeze replay
+                self._freezer.cache_output(
+                    "monitor", monitor_cache_key, monitor_responses
+                )
 
         # aggregate responses and generate final output
         monitor_responses_str = "\n".join(monitor_responses)
@@ -421,15 +451,33 @@ class Mindstorm:
         )
         cprint(f"Monitor responses: {monitor_responses_str}\n", color=CYAN)
 
-        # R16: use_reasoning controls whether the controller generates a
-        # <think> block; when off, prefill is disabled and no reasoning
-        # is extracted
-        full_response = self.pipeline(
-            response_prompt, max_new_tokens=8192,
-            prefill=self.use_reasoning,
-        )
+        # R14: check if controller is frozen
+        controller_cache_key = ContentCache.make_key({
+            "module": "controller",
+            "prompt": response_prompt,
+            "system_prompt_hash": hashlib.sha256(
+                updated_system_prompt.encode("utf-8")
+            ).hexdigest(),
+        })
+        frozen_controller = False
+        if self._freezer.should_freeze("controller"):
+            cached = self._freezer.get_cached("controller", controller_cache_key)
+            if cached is not None:
+                full_response = cached["full_response"]
+                thinking_content = cached.get("thinking_content")
+                frozen_controller = True
+                logger.debug("R14: using frozen controller output")
+
+        if not frozen_controller:
+            # R16: use_reasoning controls whether the controller generates a
+            # <think> block; when off, prefill is disabled and no reasoning
+            # is extracted
+            full_response = self.pipeline(
+                response_prompt, max_new_tokens=8192,
+                prefill=self.use_reasoning,
+            )
         thinking_content = None
-        if self.use_reasoning:
+        if not frozen_controller and self.use_reasoning:
             thinking_content = self._extract_thinking_content(full_response)
         # R16: store full reasoning for logging before any cap
         full_thinking_content = thinking_content
@@ -445,6 +493,13 @@ class Mindstorm:
 
         # M7: extract and validate the command from <result> tags
         response, parse_status = self._parse_action(full_response)
+
+        # R14: cache controller output for potential freeze replay
+        if not frozen_controller:
+            self._freezer.cache_output("controller", controller_cache_key, {
+                "full_response": full_response,
+                "thinking_content": full_thinking_content,
+            })
 
         if thinking_content:
             cprint(f"Controller reasoning: {thinking_content}", color=YELLOW)
@@ -698,7 +753,27 @@ class Mindstorm:
                 registry_summary=self.landmark_memory.summary(),
                 current_item=current_item,
             )
-            response = self.memory_pipeline(input_prompt, max_new_tokens=8192)
+
+            # R14: check if curator is frozen
+            curator_cache_key = ContentCache.make_key({
+                "module": "curator",
+                "prompt": input_prompt,
+            })
+            if self._freezer.should_freeze("curator"):
+                cached = self._freezer.get_cached("curator", curator_cache_key)
+                if cached is not None:
+                    response = cached
+                    logger.debug("R14: using frozen curator output")
+                else:
+                    logger.warning(
+                        "R14: curator frozen but no cached output for step %d",
+                        step,
+                    )
+                    response = self.memory_pipeline(input_prompt, max_new_tokens=8192)
+                    self._freezer.cache_output("curator", curator_cache_key, response)
+            else:
+                response = self.memory_pipeline(input_prompt, max_new_tokens=8192)
+                self._freezer.cache_output("curator", curator_cache_key, response)
             delta = parse_delta_json(response)
             if delta is None:
                 cprint(

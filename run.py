@@ -98,6 +98,19 @@ class Brain:
 
         self.at_detector = pyapriltags.Detector(families="tag16h5", quad_decimate=1.0)
 
+        # R11b: when batched mode is active, run_batched() creates its own
+        # BatchedIsaacSimInterface -- skip creating the regular interface here
+        # to avoid starting two SimulationApp instances.
+        batch_cfg = self.config.get("batch", {}) or {}
+        self._batched = (
+            batch_cfg.get("enabled", False)
+            and int(batch_cfg.get("k", 1)) > 1
+        )
+        if self._batched:
+            print("Initializing Brain in BATCHED ISAAC SIM mode (R11b)")
+            self.interface = None
+            return
+
         # instantiate the robot interface based on config
         interface_name = self.config.get("interface")
         if interface_name == "alhakami_limb":
@@ -260,7 +273,8 @@ class Brain:
         cprint(f"JSONL run log finalised: {jsonl_path}", color=GRAY, flush=True)
 
     def close(self) -> None:
-        self.interface.close()
+        if self.interface is not None:
+            self.interface.close()
 
     def run_mindstorm(self) -> None:
         # R13/R15: mode dispatch -- probe and noise_floor modes bypass
@@ -294,6 +308,12 @@ class Brain:
                 color=CYAN, flush=True,
             )
             mindstorm.close()
+            return
+
+        # R11b: dispatch to batched mode if configured
+        batch_cfg = self.config.get("batch", {}) or {}
+        if batch_cfg.get("enabled", False) and int(batch_cfg.get("k", 1)) > 1:
+            self.run_batched()
             return
 
         # initialize mindstorm and create per-run log directory
@@ -712,6 +732,295 @@ class Brain:
             cprint(f"Step counts saved to {outfile}", color=GRAY)
 
         self._flush_memory(mindstorm)
+
+    def run_batched(self) -> None:
+        """R11b: lockstep batched episodes with K parallel robot slots."""
+        from batched_sim import BatchedIsaacSimInterface
+
+        batch_cfg = self.config.get("batch", {}) or {}
+        K = int(batch_cfg.get("k", 1))
+        recycle = batch_cfg.get("recycle_episodes", True)
+
+        cprint(f"R11b: starting batched run with K={K}", color=BLUE, flush=True)
+
+        # create batched interface (replaces self.interface for this run)
+        interface = BatchedIsaacSimInterface(self.config)
+        interface.warmup()
+
+        # create K independent Mindstorm agents and tasks
+        agents = [Mindstorm(self.config) for _ in range(K)]
+        task = make_task(self.config)
+        tasks = [make_task(self.config) for _ in range(K)] if task is not None else [None] * K
+        if task is not None:
+            for slot_tasks in tasks:
+                if slot_tasks is not None:
+                    slot_tasks._external_task = True
+
+        base_seed = self.config.get("episode_seed", 42)
+        num_episodes = self.config.get("num_episodes", 1) if task is not None else 1
+        save_logs = self.config.get("save_logs", False)
+        debug = self.config.get("debug", True)
+        start_time = time.time()
+
+        # create per-run log directory
+        run_log_dir = None
+        slot_log_dirs: dict[int, str] = {}
+        slot_jsonl_paths: dict[int, str] = {}
+        slot_step_loggers: dict[int, StepLogger] = {}
+        if save_logs:
+            run_log_dir, _ = self._create_run_log_dir()
+            run_id = os.path.basename(run_log_dir)
+            for i in range(K):
+                slot_dir = os.path.join(run_log_dir, f"slot_{i}")
+                os.makedirs(slot_dir, exist_ok=True)
+                slot_log_dirs[i] = slot_dir
+                slot_jsonl_paths[i] = os.path.join(slot_dir, "run.jsonl")
+                slot_step_loggers[i] = StepLogger(
+                    slot_dir, f"{run_id}_slot{i}"
+                )
+
+        # sample initial conditions and reset all slots
+        slot_episode_count = [0] * K
+        slot_step_counts: list[list[int]] = [[] for _ in range(K)]
+
+        def _reset_slot(i: int) -> None:
+            slot_episode_count[i] += 1
+            seed = base_seed + i + (slot_episode_count[i] - 1) * K
+            if tasks[i] is not None:
+                tasks[i].reset()
+                ic = tasks[i].sample_initial_conditions(random.Random(seed))
+                interface.reset_state(
+                    i,
+                    robot_pose=ic.get("robot_pose"),
+                    target_pose=ic.get("target_pose"),
+                )
+            else:
+                interface.reset_state(i)
+            agents[i].reset_state(step=0)
+
+        for i in range(K):
+            _reset_slot(i)
+
+        active = set(range(K))
+        global_steps = [0] * K
+        interrupted = False
+
+        try:
+            while (
+                active
+                and time.time() - start_time < 60 * self.config["runtime"]
+            ):
+                # 1. Capture: one render flush, read all K camera sets
+                all_images = interface.get_all_camera_images()
+
+                for i in sorted(active):
+                    agents[i].set_simulation_images(all_images[i])
+                    agents[i].robot_position_str = (
+                        interface.get_robot_position_str(i)
+                    )
+
+                # 2. Agent pipeline: serial over K slots
+                responses: dict[int, str] = {}
+                inference_times: dict[int, float] = {}
+                for i in sorted(active):
+                    global_steps[i] += 1
+                    try:
+                        _t0 = time.time()
+                        resp = call_with_api_retry(
+                            agents[i],
+                            attempts=self.config.get("api_retry_attempts", 5),
+                            delay=self.config.get("api_retry_delay", 60),
+                        )
+                        inference_times[i] = time.time() - _t0
+                        responses[i] = resp
+                    except ValueError as e:
+                        if "parse_failure" in str(e):
+                            cprint(
+                                f"[PARSE] slot {i} terminated: {e}",
+                                color=YELLOW, flush=True,
+                            )
+                            interface.slots[i].task_completed = True
+                            interface.slots[i].completion_reason = "parse_failure"
+                            active.discard(i)
+                            continue
+                        raise
+
+                # 3. Execute: serial over K slots
+                for i in sorted(active):
+                    if i not in responses:
+                        continue
+                    command = responses[i]
+                    if self.config.get("parse_mode", "strict") == "legacy":
+                        tokens = command.split()
+                        if tokens:
+                            command = tokens[-1]
+                    result = interface.execute_command(i, command)
+
+                    # R7: inference delay
+                    interface._last_inference_wall_s = inference_times.get(i)
+                    interface.apply_inference_delay(i)
+
+                    agents[i].record_action_result(result)
+
+                    # 4. Task check per slot
+                    _task_info = None
+                    if tasks[i] is not None:
+                        gt = interface.get_ground_truth(i)
+                        _task_info = tasks[i].step(gt)
+
+                    # 5. Logging per slot
+                    if save_logs and i in slot_jsonl_paths:
+                        li = agents[i].last_interaction
+                        entry = {
+                            "iteration": global_steps[i],
+                            "slot_id": i,
+                            "timestamp": datetime.now().isoformat(),
+                            "command": responses[i],
+                            "execution_result": result if result else "Command executed",
+                        }
+                        fc = interface.get_frame_counts(i)
+                        if fc:
+                            entry["frame_counts"] = fc
+                        mag = interface.slots[i].last_action_magnitude
+                        if mag is not None:
+                            entry["action_magnitude"] = mag
+                        if _task_info is not None:
+                            entry["task"] = _task_info
+                        entry.update(li)
+                        self._append_jsonl(slot_jsonl_paths[i], entry)
+
+                        # R5: structured step record
+                        rec = StepRecord(
+                            f"{os.path.basename(run_log_dir)}_slot{i}",
+                            global_steps[i],
+                        )
+                        rec.set("inference_wall_s", inference_times.get(i))
+                        rec.set("slot_id", i)
+                        rec.set_agent_inputs(
+                            proprioceptive_state=agents[i].robot_position_str,
+                            visual_query=li.get("monitor_prompt"),
+                            image_refs=[],
+                            monitor_descriptions=li.get("monitor_responses"),
+                            previous_reasoning=li.get("previous_reasoning"),
+                            rendered_history=agents[i]._render_react_history(),
+                            rendered_registry=li.get("environment_memory"),
+                            registry_version=li.get("registry_version"),
+                        )
+                        rec.set("system_prompt_hash", li.get("system_prompt_hash"))
+                        rec.set_agent_outputs(
+                            raw_responses={"controller": li.get("full_response")},
+                            think_content=li.get("thinking_content"),
+                            parsed_action=li.get("command"),
+                            action_distribution=li.get("action_distribution"),
+                            parse_status=li.get("parse_status"),
+                        )
+                        rec.set_execution(
+                            hal_command=responses[i],
+                            action_magnitudes=mag,
+                            before_pose=interface.slots[i].last_before_pose,
+                            after_pose=interface.slots[i].last_after_pose,
+                            executed_result=result if result else "Command executed",
+                        )
+                        gt_log = interface.get_ground_truth(i)
+                        rec.set_ground_truth(
+                            robot_pose=gt_log.get("robot_pose"),
+                            robot_velocity=gt_log.get("robot_velocity"),
+                            settle_status=gt_log.get("settle_status"),
+                            target_pose=gt_log.get("target_pose"),
+                            landmark_poses=gt_log.get("landmark_poses"),
+                        )
+                        rec.set_state(
+                            registry_snapshot=agents[i].landmark_memory.to_dict(),
+                        )
+                        if _task_info is not None:
+                            rec.set("task", _task_info)
+                        rec.set("action_history", list(agents[i]._action_history))
+                        slot_step_loggers[i].write_step(rec)
+
+                    # 6. Check termination and recycle
+                    terminated = False
+                    if _task_info is not None and _task_info["is_terminated"]:
+                        terminated = True
+                    elif interface.slots[i].task_completed:
+                        terminated = True
+
+                    if terminated:
+                        slot_step_counts[i].append(global_steps[i])
+                        cprint(
+                            f"R11b: slot {i} episode {slot_episode_count[i]} "
+                            f"done at step {global_steps[i]}",
+                            color=BLUE, flush=True,
+                        )
+
+                        # write episode summary
+                        if save_logs and i in slot_step_loggers:
+                            reason = (
+                                _task_info.get("termination_reason", "completed")
+                                if _task_info else
+                                interface.slots[i].completion_reason or "completed"
+                            )
+                            slot_step_loggers[i].write_summary(EpisodeSummary(
+                                run_id=f"{os.path.basename(run_log_dir)}_slot{i}",
+                                outcome=reason,
+                                termination_reason=reason,
+                                steps=global_steps[i],
+                                censored=False,
+                                initial_state={},
+                            ))
+
+                        if (
+                            recycle
+                            and slot_episode_count[i] < num_episodes
+                        ):
+                            global_steps[i] = 0
+                            _reset_slot(i)
+                            cprint(
+                                f"R11b: slot {i} recycled -> episode "
+                                f"{slot_episode_count[i]}",
+                                color=BLUE, flush=True,
+                            )
+                        else:
+                            active.discard(i)
+
+                time.sleep(self.config.get("sleep", 0))
+
+        except KeyboardInterrupt:
+            interrupted = True
+            cprint(
+                "R11b: run interrupted - finalising logs...",
+                color=GRAY, flush=True,
+            )
+        except BaseException:
+            for agent in agents:
+                agent.close()
+            interface.close()
+            raise
+
+        # write batch summary
+        elapsed = time.time() - start_time
+        if save_logs and run_log_dir is not None:
+            summary = {
+                "type": "batch_summary",
+                "k": K,
+                "elapsed_s": round(elapsed, 1),
+                "interrupted": interrupted,
+                "slot_episodes": slot_episode_count,
+                "slot_step_counts": slot_step_counts,
+            }
+            summary_path = os.path.join(run_log_dir, "batch_summary.json")
+            with open(summary_path, "w") as f:
+                json.dump(summary, f, indent=2)
+            cprint(f"R11b: batch summary -> {summary_path}", color=GRAY, flush=True)
+
+        for agent in agents:
+            agent.close()
+        interface.close()
+
+        cprint(
+            f"R11b: batched run complete. {sum(slot_episode_count)} episodes "
+            f"across {K} slots in {elapsed:.0f}s",
+            color=BLUE, flush=True,
+        )
 
     def run_mindstorm_random(self) -> None:
         # initialize mindstorm and load available tool names

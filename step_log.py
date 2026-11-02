@@ -156,6 +156,7 @@ class StepRecord:
         before_pose: dict[str, Any] | None = None,
         after_pose: dict[str, Any] | None = None,
         executed_result: str | None = None,
+        frame_counts: dict[str, int] | None = None,
     ) -> None:
         self._data["execution"] = {
             "hal_command": hal_command,
@@ -163,6 +164,7 @@ class StepRecord:
             "before_pose": before_pose,
             "after_pose": after_pose,
             "executed_result": executed_result,
+            "frame_counts": frame_counts,
         }
 
     def set_events(self, perturbations: list[dict[str, Any]] | None = None) -> None:

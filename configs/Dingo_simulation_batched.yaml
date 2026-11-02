@@ -1,0 +1,40 @@
+defaults:
+    - Dingo_simulation
+    - _self_
+
+# Use MockLLM to avoid loading the 50GB Qwen model alongside Isaac Sim
+# (shared memory on Jetson GB10 causes OOM). Switch to a real model for
+# production study runs.
+model: "MockLLM"
+
+# R11b: batched simulation config -- uses the generated batched USD scene
+sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo_obstacle_batched.usd"
+sim_graph_path: "/Graphs/differential_controller"
+
+# batched episode settings
+batch:
+    enabled: true
+    k: 2
+    slot_spacing: 100.0
+    slot_prefix: "slot_{i}"
+    recycle_episodes: false
+
+# task: visual approach so episodes terminate
+task:
+    type: "visual_approach"
+    goal_distance: 1.0
+    task_step_budget: 20
+    initial_conditions:
+        robot_x_min: -3.0
+        robot_x_max: 3.0
+        robot_y_min: -3.0
+        robot_y_max: 3.0
+        robot_z: 0.0
+        target_pose: ~
+
+num_episodes: 1
+runtime: 15
+sleep: 0
+debug: true
+save_logs: true
+sim_headless: true

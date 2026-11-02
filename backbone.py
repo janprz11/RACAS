@@ -382,6 +382,25 @@ class AbstractLocalVLM(AbstractVLM):
             f"{type(self).__name__} does not support logit extraction"
         )
 
+    def _forward_hidden_states(
+        self,
+        payload: list[dict[str, Any]],
+        continuation: str,
+        layers: list[int],
+        dtype: str = "float16",
+    ) -> dict[str, Any]:
+        """R4: Run a forward pass and capture hidden states at specified layers.
+
+        Subclasses that support hidden-state capture should override this.
+        The default raises ``NotImplementedError``.
+
+        Returns a dict with keys: ``layers``, ``dtype``, ``model_revision``,
+        ``activations`` (dict mapping layer index to numpy array).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support hidden-state capture"
+        )
+
     def _send_payload_batch(
         self,
         payloads: list[list[dict[str, Any]]],
@@ -1004,6 +1023,112 @@ class AbstractQwenVLM(AbstractLocalVLM):
         # logits shape: (1, seq_len, vocab_size) -- take last position
         return outputs.logits[0, -1, :].detach().float().cpu()
 
+    def _forward_hidden_states(
+        self,
+        payload: list[dict[str, Any]],
+        continuation: str,
+        layers: list[int],
+        dtype: str = "float16",
+    ) -> dict[str, Any]:
+        """R4: Capture residual-stream activations at the decision token.
+
+        Uses PyTorch forward hooks on the requested transformer layers
+        to capture the hidden state at the last token position.  Hooks
+        are registered before the forward pass and removed immediately
+        after.
+
+        Returns:
+            {
+                "layers": [0, 12, 24],
+                "dtype": "float16",
+                "model_revision": "...",
+                "activations": {0: np.ndarray, 12: np.ndarray, ...},
+            }
+        """
+        _ensure_torch()
+        import numpy as np
+
+        # Build inputs (same as _forward_logits)
+        base_inputs = self._processor.apply_chat_template(
+            list(payload),
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            enable_thinking=False,
+            add_generation_prompt=True,
+        )
+        base_ids = base_inputs["input_ids"][0]
+        cont_ids = self._processor.tokenizer.encode(
+            continuation, add_special_tokens=False, return_tensors="pt",
+        )[0]
+        input_ids = torch.cat([base_ids, cont_ids]).unsqueeze(0)
+        attention_mask = torch.ones_like(input_ids)
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        inputs = {k: v.to(self._model.device) for k, v in inputs.items()}
+
+        # Register hooks on the requested layers
+        captured: dict[int, Any] = {}
+        handles = []
+
+        # Get the transformer layers (model-specific path)
+        model_layers = None
+        if hasattr(self._model, "model") and hasattr(self._model.model, "layers"):
+            model_layers = self._model.model.layers
+        elif hasattr(self._model, "transformer") and hasattr(self._model.transformer, "h"):
+            model_layers = self._model.transformer.h
+
+        if model_layers is None:
+            raise RuntimeError(
+                "Cannot locate transformer layers for hidden-state capture"
+            )
+
+        for layer_idx in layers:
+            if layer_idx >= len(model_layers):
+                raise ValueError(
+                    f"Layer {layer_idx} out of range "
+                    f"(model has {len(model_layers)} layers)"
+                )
+
+            def _make_hook(idx: int):
+                def hook(module, input, output):
+                    # output is typically a tuple; first element is the
+                    # hidden state tensor of shape (batch, seq_len, hidden_dim)
+                    if isinstance(output, tuple):
+                        hs = output[0]
+                    else:
+                        hs = output
+                    # capture the last token's hidden state
+                    captured[idx] = hs[0, -1, :].detach().cpu()
+                return hook
+
+            h = model_layers[layer_idx].register_forward_hook(
+                _make_hook(layer_idx)
+            )
+            handles.append(h)
+
+        try:
+            with torch.no_grad():
+                self._model.forward(**inputs)
+        finally:
+            for h in handles:
+                h.remove()
+
+        # Convert to numpy with requested dtype
+        np_dtype = np.float16 if dtype == "float16" else np.float32
+        activations = {}
+        for layer_idx, tensor in captured.items():
+            activations[layer_idx] = tensor.numpy().astype(np_dtype)
+
+        return {
+            "layers": layers,
+            "dtype": dtype,
+            "model_revision": getattr(self, "MODEL_ID", "unknown"),
+            "activations": activations,
+        }
+
 
 class Qwen27B(AbstractQwenVLM):
 
@@ -1047,7 +1172,13 @@ class MockLLM(AbstractLLM):
     def MODEL_ID(self) -> str:
         return "mock/MockLLM"
 
-    def __call__(self, prompt: str, max_new_tokens: int = 256) -> str:
+    def __call__(
+        self,
+        prompt: str,
+        image: Any = None,
+        max_new_tokens: int = 256,
+        **kwargs: Any,
+    ) -> str:
         self._last_prompt = prompt
         resp = self._responses[self._call_count % len(self._responses)]
         self._call_count += 1

@@ -89,6 +89,11 @@ task:
         target_pose: ~                                 # null = use scene default
     setpoint: ~                                        # station_keeping set-point {x, y, z}
     deviation_threshold: 0.5                           # meters (station_keeping)
+    # R9: moving-target and path-following task parameters
+    path_type: ~                                       # "straight", "circular", "sinusoidal", "random_walk"
+    path_params: {}                                    # passed to trajectory constructor
+    tracking_threshold: 1.5                            # meters (moving_target_following success threshold)
+    waypoints: ~                                       # list of {x, y} for path_following
 episode_seed: 42                                       # base seed for IC sampling
 
 # === parsing (M7) ===
@@ -165,3 +170,42 @@ command_execution_event_file:
     "prompts/command_execution_event.txt"
 object_detection_event_file:
     "prompts/object_detection_event.txt"
+
+# === perturbation framework (R12) ===
+perturbations:
+    enabled: false
+    seed: 42
+    schedule: []
+    # Example entry:
+    # - step: 5
+    #   type: "actuator_drop"
+    #   point: "before_execute"
+    #   params: {replacement: "no_op"}
+
+# === hidden-state capture (R4) ===
+hidden_state_capture:
+    enabled: false
+    layers: []                                         # e.g. [0, 12, 24, 31]
+    dtype: "float16"
+
+# === caching and component freezing (R14) ===
+cache:
+    enabled: false
+    cache_dir: ~                                       # null = in-memory only
+    freeze:
+        monitor: false
+        controller: false
+        curator: false
+    counterfactual:
+        enabled: false
+        source_run: ~
+        source_step: ~
+        modifications: {}
+
+# === lockstep batched episodes (R11b) ===
+batch:
+    enabled: false
+    k: 1                                               # number of parallel slots (max 8)
+    slot_spacing: 100.0                                # meters between slot origins (for IC offset)
+    slot_prefix: "slot_{i}"                            # naming template for USD prim prefixes
+    recycle_episodes: true                             # start new episode when a slot finishes

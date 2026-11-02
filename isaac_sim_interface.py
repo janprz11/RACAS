@@ -772,7 +772,18 @@ class IsaacSimInterface:
         return dict(self._frame_counter)
 
     def _apply_inference_delay(self) -> None:
-        """R7: advance simulation to model inference latency."""
+        """R7: advance simulation to model inference latency.
+
+        Frame sequence per step (R7 documentation):
+          1. **action** -- frames from ``_run_action()`` executing the command
+          2. **camera_flush** -- frames to flush the render pipeline
+          3. **settle** -- frames from ``_wait_for_settle()`` (velocity check)
+          4. **delay** -- frames from this method (inference delay)
+
+        Moving targets that are teleport-based (R9 ``MovingTargetFollowing``)
+        do NOT move during delay frames; their position is only updated at
+        the start of each control step.  Physics-driven targets do evolve.
+        """
         delay_cfg = self.config.get("sim_delay", {}) or {}
         mode = delay_cfg.get("mode", "zero")
         if mode == "zero":
