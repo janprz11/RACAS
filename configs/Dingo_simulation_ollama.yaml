@@ -1,0 +1,7 @@
+defaults:
+    - Dingo_simulation
+    - _self_
+
+# Qwen 3.6-27B served via ollama (q8_0 quantisation, ~30GB).
+# Requires: ollama pull qwen3.6:27b-q8_0
+model: "OllamaQwen27B"

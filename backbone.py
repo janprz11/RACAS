@@ -61,6 +61,7 @@ __all__ = [
     "ChatGPT56Sol",
     "MockLLM",
     "MockVLM",
+    "OllamaQwen27B",
     "Qwen27B",
 ]
 
@@ -1135,6 +1136,116 @@ class Qwen27B(AbstractQwenVLM):
     @property
     def MODEL_ID(self) -> str:
         return "Qwen/Qwen3.6-27B"
+
+
+# ---------------------------------------------------------------------------
+# Ollama backend -- quantised models served via ollama's native HTTP API
+# ---------------------------------------------------------------------------
+
+
+class OllamaQwen27B(AbstractRemoteVLM):
+    """Qwen 3.6-27B served by a local ollama instance (q8_0 quantisation).
+
+    Requires ``ollama pull qwen3.6:27b-q8_0`` and a running ollama server
+    (``ollama serve`` or the systemd service).  Uses the native ollama
+    ``/api/chat`` endpoint with ``think: false`` to disable the model's
+    internal reasoning tokens (which otherwise inflate generation time by
+    10-100x).
+    """
+
+    OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+
+    @property
+    def MODEL_ID(self) -> str:
+        return "qwen3.6:27b-q8_0"
+
+    def __call__(
+        self,
+        prompt: str,
+        image: "Image.Image | None" = None,
+        max_new_tokens: int = 256,
+        prefill: bool = False,
+        **kwargs: Any,
+    ) -> str:
+        # prefill is accepted for call-site compatibility with local VLM
+        # backends but ignored -- ollama thinking is controlled via the
+        # ``think`` field in the request body.
+        return super().__call__(prompt, image=image, max_new_tokens=max_new_tokens)
+
+    def _make_client(self) -> str:
+        """Return the base URL (no external client library needed)."""
+        return self.OLLAMA_URL
+
+    def _send_payload(
+        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
+    ) -> str:
+        import json
+        import urllib.request
+
+        # convert internal payload to ollama's native message format
+        messages = list()
+        for message in payload:
+            if message["role"] == "system":
+                messages.append(
+                    {"role": "system", "content": message["content"][0]["text"]}
+                )
+            elif message["role"] == "user":
+                text_parts = list()
+                images = list()
+                for item in message["content"]:
+                    if item["type"] == "text":
+                        text_parts.append(item["text"])
+                    elif item["type"] == "image":
+                        try:
+                            buffered = BytesIO()
+                            item["image"].save(buffered, format="PNG")
+                            images.append(
+                                base64.b64encode(buffered.getvalue()).decode("utf-8")
+                            )
+                        except OSError as e:
+                            logging.warning(
+                                f"Failed to process image: {e}. Skipping image."
+                            )
+                msg: dict[str, Any] = {
+                    "role": "user",
+                    "content": " ".join(text_parts),
+                }
+                if images:
+                    msg["images"] = images
+                messages.append(msg)
+            elif message["role"] == "assistant":
+                messages.append(
+                    {"role": "assistant", "content": message["content"][0]["text"]}
+                )
+
+        body: dict[str, Any] = {
+            "model": self.MODEL_ID,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"num_predict": max_new_tokens},
+        }
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            body["options"]["temperature"] = decoding["temperature"]
+        if decoding.get("top_p") is not None:
+            body["options"]["top_p"] = decoding["top_p"]
+        if decoding.get("seed") is not None:
+            body["options"]["seed"] = decoding["seed"]
+
+        url = f"{self._client}/api/chat"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = urllib.request.urlopen(req, timeout=300)
+        data = json.loads(resp.read())
+
+        content = data.get("message", {}).get("content")
+        if not content:
+            raise RuntimeError(f"Ollama returned no content: {data}")
+        return content
 
 
 # ---------------------------------------------------------------------------

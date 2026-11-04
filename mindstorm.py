@@ -9,6 +9,7 @@ from backbone import (
     Llama11B_FP8,
     MockLLM,
     MockVLM,
+    OllamaQwen27B,
     Qwen27B,
 )
 from cache import ComponentFreezer, ContentCache
@@ -333,6 +334,7 @@ class Mindstorm:
             "ChatGPT56Sol": ChatGPT56Sol,
             "Llama11B": Llama11B,
             "Llama11B_FP8": Llama11B_FP8,
+            "OllamaQwen27B": OllamaQwen27B,
             "Qwen27B": Qwen27B,
             "MockLLM": MockLLM,
             "MockVLM": MockVLM,

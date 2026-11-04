@@ -2,9 +2,9 @@ defaults:
     - Dingo_simulation
     - _self_
 
-# Use MockLLM to avoid loading the 50GB Qwen model alongside Isaac Sim
-# (shared memory on Jetson GB10 causes OOM). Switch to a real model for
-# production study runs.
+# Use MockLLM for infrastructure testing. For real runs, use OllamaQwen27B
+# which serves quantised Qwen 3.6-27B (~30GB) via ollama, fitting alongside
+# Isaac Sim within the Jetson GB10's 121GB unified memory.
 model: "MockLLM"
 
 # R11b: batched simulation config -- uses the generated batched USD scene
