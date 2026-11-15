@@ -401,7 +401,6 @@ class BatchedIsaacSimInterface:
 
         cfg = slot.config
         for cam_name in cfg.camera_names:
-            # search by the full prefixed name
             camera_prim = None
             base_name = cam_name.split("/")[-1]
             for prim in self.stage.Traverse():
@@ -422,7 +421,6 @@ class BatchedIsaacSimInterface:
                 continue
 
             camera_path = str(camera_prim.GetPath())
-            # use a unique sensor name to avoid collisions across slots
             sensor_name = f"slot{slot.slot_id}_{base_name}"
             cam_sensor = Camera(
                 prim_path=camera_path,
@@ -441,12 +439,26 @@ class BatchedIsaacSimInterface:
 
     def warmup(self) -> None:
         """Warmup all cameras across all slots."""
+        import numpy as np
+
         print("R11b: warming up cameras...", flush=True)
         for i in range(120):
             self.world.step(render=True)
-            if i % 20 == 0:
-                print(f"  warmup frame {i}...", flush=True)
-        print("R11b: camera warmup complete", flush=True)
+
+        # verify each camera returns data
+        all_ready = True
+        for slot in self.slots:
+            for cam_name, cam_sensor in slot.cameras.items():
+                rgba = cam_sensor.get_rgba()
+                if rgba is None or not isinstance(rgba, np.ndarray):
+                    print(
+                        f"  WARNING: slot {slot.slot_id} '{cam_name}': "
+                        f"no data after warmup",
+                        flush=True,
+                    )
+                    all_ready = False
+        status = "all cameras ready" if all_ready else "some cameras failed"
+        print(f"R11b: warmup complete ({status})", flush=True)
 
     # -------------------------------------------------------------------
     # Physics step
@@ -478,9 +490,26 @@ class BatchedIsaacSimInterface:
         from PIL import Image
 
         slot = self.slots[slot_id]
-        # flush render products for this slot's cameras
         for _ in range(len(slot.cameras) + 1):
             self.step(category="camera_flush")
+        return self._read_cameras(slot)
+
+    def get_all_camera_images(self) -> dict[int, dict[str, Any]]:
+        """Capture images from all slots."""
+        # flush render for all cameras
+        total_cameras = sum(len(s.cameras) for s in self.slots)
+        for _ in range(total_cameras + 2):
+            self.step(category="camera_flush")
+
+        all_images: dict[int, dict[str, Any]] = {}
+        for slot in self.slots:
+            all_images[slot.slot_id] = self._read_cameras(slot)
+        return all_images
+
+    def _read_cameras(self, slot: "SlotState") -> dict[str, Any]:
+        """Read RGBA from each camera in a slot."""
+        import numpy as np
+        from PIL import Image
 
         images = {}
         for cam_name, cam_sensor in slot.cameras.items():
@@ -500,38 +529,6 @@ class BatchedIsaacSimInterface:
             except Exception:
                 images[cam_name] = self._placeholder_image()
         return images
-
-    def get_all_camera_images(self) -> dict[int, dict[str, Any]]:
-        """Capture images from all slots with a single render flush."""
-        import numpy as np
-        from PIL import Image
-
-        # one batch flush: enough frames for all cameras across all slots
-        total_cameras = sum(len(s.cameras) for s in self.slots)
-        for _ in range(total_cameras + 1):
-            self.step(category="camera_flush")
-
-        all_images: dict[int, dict[str, Any]] = {}
-        for slot in self.slots:
-            images = {}
-            for cam_name, cam_sensor in slot.cameras.items():
-                try:
-                    rgba = cam_sensor.get_rgba()
-                    if (
-                        rgba is not None
-                        and isinstance(rgba, np.ndarray)
-                        and rgba.size > 0
-                    ):
-                        rgb = rgba[:, :, :3]
-                        images[cam_name] = Image.fromarray(
-                            rgb.astype(np.uint8), "RGB"
-                        )
-                    else:
-                        images[cam_name] = self._placeholder_image()
-                except Exception:
-                    images[cam_name] = self._placeholder_image()
-            all_images[slot.slot_id] = images
-        return all_images
 
     # -------------------------------------------------------------------
     # Action execution
@@ -819,14 +816,14 @@ class BatchedIsaacSimInterface:
     ) -> None:
         """R8: teleport one slot's robot and/or target.
 
-        Poses are in slot-local coordinates; the slot's origin offset
-        is added automatically.
+        Poses are in slot-local coordinates.  The slot root Xform
+        (from the batched USD scene) already carries the spatial offset,
+        so we must NOT add origin_offset here -- that would double it.
         """
-        from pxr import Gf, UsdGeom, UsdPhysics
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
         import numpy as np
 
         slot = self.slots[slot_id]
-        offset = slot.origin_offset
 
         if robot_pose is not None and slot.robot_body_path:
             prim = self.stage.GetPrimAtPath(slot.robot_body_path)
@@ -834,11 +831,7 @@ class BatchedIsaacSimInterface:
             q = robot_pose["orientation_quat"]
             self._teleport_xformable(
                 prim,
-                Gf.Vec3d(
-                    pos["x"] + offset["x"],
-                    pos["y"] + offset["y"],
-                    pos["z"] + offset["z"],
-                ),
+                Gf.Vec3d(pos["x"], pos["y"], pos["z"]),
                 q,
             )
             if prim.HasAPI(UsdPhysics.RigidBodyAPI):
@@ -855,18 +848,14 @@ class BatchedIsaacSimInterface:
             q = target_pose["orientation_quat"]
             self._teleport_xformable(
                 prim,
-                Gf.Vec3d(
-                    pos["x"] + offset["x"],
-                    pos["y"] + offset["y"],
-                    pos["z"] + offset["z"],
-                ),
+                Gf.Vec3d(pos["x"], pos["y"], pos["z"]),
                 q,
             )
-            slot.target_world_pos = np.array([
-                pos["x"] + offset["x"],
-                pos["y"] + offset["y"],
-                pos["z"] + offset["z"],
-            ])
+            # read back world position (includes slot root offset)
+            xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+            world_xform = xform_cache.GetLocalToWorldTransform(prim)
+            wpos = world_xform.ExtractTranslation()
+            slot.target_world_pos = np.array([wpos[0], wpos[1], wpos[2]])
 
         slot.reset_episode()
 

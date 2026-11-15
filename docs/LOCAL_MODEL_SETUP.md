@@ -8,14 +8,7 @@
 
 ## Usage
 
-Set `model: "Qwen27B"` in your config, or use the pre-made config:
-
-```bash
-LD_PRELOAD="/lib/aarch64-linux-gnu/libgomp.so.1" \
-    python run.py --config-name Dingo_simulation_local
-```
-
-Or override the model on any existing config:
+Override the model on any config:
 
 ```bash
 LD_PRELOAD="/lib/aarch64-linux-gnu/libgomp.so.1" \

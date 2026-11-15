@@ -11,6 +11,7 @@ from backbone import (
     MockVLM,
     OllamaQwen27B,
     Qwen27B,
+    TensorRTQwen27B,
 )
 from cache import ComponentFreezer, ContentCache
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
@@ -336,6 +337,7 @@ class Mindstorm:
             "Llama11B_FP8": Llama11B_FP8,
             "OllamaQwen27B": OllamaQwen27B,
             "Qwen27B": Qwen27B,
+            "TensorRTQwen27B": TensorRTQwen27B,
             "MockLLM": MockLLM,
             "MockVLM": MockVLM,
         }
@@ -503,9 +505,8 @@ class Mindstorm:
                 "thinking_content": full_thinking_content,
             })
 
-        if thinking_content:
-            cprint(f"Controller reasoning: {thinking_content}", color=YELLOW)
-        cprint(f"Controller response: {response} (parse: {parse_status})", color=YELLOW)
+        cprint(f"Controller full output:\n{full_response}", color=YELLOW)
+        cprint(f"Controller action: {response} (parse: {parse_status})", color=YELLOW)
 
         # R3: action-distribution readout (purely observational)
         action_distribution_result = None

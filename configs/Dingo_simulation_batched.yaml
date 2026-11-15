@@ -2,10 +2,10 @@ defaults:
     - Dingo_simulation
     - _self_
 
-# Use MockLLM for infrastructure testing. For real runs, use OllamaQwen27B
-# which serves quantised Qwen 3.6-27B (~30GB) via ollama, fitting alongside
-# Isaac Sim within the Jetson GB10's 121GB unified memory.
-model: "MockLLM"
+# TensorRT Edge-LLM with NVFP4 + MTP (~30 tok/s).
+model: "TensorRTQwen27B"
+# model: "MockLLM"                                   # infrastructure testing
+# algorithm: "mindstorm_random"                      # random action baseline
 
 # R11b: batched simulation config -- uses the generated batched USD scene
 sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo_obstacle_batched.usd"
@@ -14,7 +14,7 @@ sim_graph_path: "/Graphs/differential_controller"
 # batched episode settings
 batch:
     enabled: true
-    k: 2
+    k: 4
     slot_spacing: 100.0
     slot_prefix: "slot_{i}"
     recycle_episodes: false
@@ -23,7 +23,7 @@ batch:
 task:
     type: "visual_approach"
     goal_distance: 1.0
-    task_step_budget: 20
+    task_step_budget: 50
     initial_conditions:
         robot_x_min: -3.0
         robot_x_max: 3.0
@@ -33,7 +33,7 @@ task:
         target_pose: ~
 
 num_episodes: 1
-runtime: 15
+runtime: 20
 sleep: 0
 debug: true
 save_logs: true

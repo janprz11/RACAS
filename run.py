@@ -813,6 +813,24 @@ class Brain:
                 # 1. Capture: one render flush, read all K camera sets
                 all_images = interface.get_all_camera_images()
 
+                # stitch and save per-slot debug images (mirrors non-batched runner)
+                slot_image_paths: dict[int, str] = {}
+                for i in sorted(active):
+                    self.current_images = all_images[i]
+                    if debug or save_logs:
+                        stitched_img = self.stitch_images()
+                    if debug:
+                        if i in slot_log_dirs:
+                            debug_path = os.path.join(slot_log_dirs[i], "debug_stitched_image.png")
+                        else:
+                            debug_path = f"debug_stitched_image_slot{i}.png"
+                        stitched_img.save(debug_path)
+                    if save_logs and i in slot_log_dirs:
+                        iter_image_name = f"iter_{global_steps[i] + 1:03d}.png"
+                        iter_path = os.path.join(slot_log_dirs[i], iter_image_name)
+                        stitched_img.save(iter_path)
+                        slot_image_paths[i] = iter_path
+
                 for i in sorted(active):
                     agents[i].set_simulation_images(all_images[i])
                     agents[i].robot_position_str = (
@@ -899,7 +917,7 @@ class Brain:
                         rec.set_agent_inputs(
                             proprioceptive_state=agents[i].robot_position_str,
                             visual_query=li.get("monitor_prompt"),
-                            image_refs=[],
+                            image_refs=[slot_image_paths[i]] if i in slot_image_paths else [],
                             monitor_descriptions=li.get("monitor_responses"),
                             previous_reasoning=li.get("previous_reasoning"),
                             rendered_history=agents[i]._render_react_history(),

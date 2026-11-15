@@ -15,7 +15,7 @@ n_monitor_runs: 1                                 # number of monitor runs per s
 save_step_counts: True                           # toggles saving the steps per episode (logs/<timestamp>/step_counts.npy; override with step_counts_outfile)
 save_logs: True                                  # toggles saving run logs (JSONL, CSV, images)
 debug: True                                       # toggles per-step debug image saves and prints
-use_memory: False                                  # ablation: set False to keep no environment memory at all
+use_memory: True                                  # ablation: set False to keep no environment memory at all
                                                    # when False, acts as alias disabling use_registry, use_action_history, and use_previous_reasoning
 use_registry: True                                 # M3: enable the landmark registry in the controller prompt
 use_action_history: True                           # M3: enable the action history in the controller prompt

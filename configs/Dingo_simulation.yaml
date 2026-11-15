@@ -4,6 +4,22 @@ defaults:
 
 interface: isaac_sim
 
+# === model selection ===
+# TensorRT Edge-LLM with NVFP4 + MTP speculative decoding (~30 tok/s).
+# The server auto-starts; just run:
+#   LD_PRELOAD="/lib/aarch64-linux-gnu/libgomp.so.1" python run.py --config-name Dingo_simulation
+# Requires: pip install "tensorrt-edgellm[server]"
+model: "TensorRTQwen27B"
+# model: "ChatGPT56Sol"                              # OpenAI API alternative
+# model: "Qwen27B"                                   # local HuggingFace (full BF16, ~50GB VRAM)
+
+# === algorithm ===
+# algorithm: "mindstorm_random"                      # random action baseline
+# max_steps: 25                                      # (random baseline only)
+# result_dir: "results/Dingo_random"                 # (random baseline only)
+# run_log_file: "results/Dingo_random/random_run_log.csv"
+# save_logs: False                                   # (random baseline only)
+
 # Isaac Sim settings
 sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo_obstacle.usd"
 sim_headless: true
@@ -12,8 +28,8 @@ sim_width: 1280
 sim_height: 720
 sim_cameras:
     - dingo_fw_camera
-    - dingo_left_camera
-    - dingo_right_camera
+    # - dingo_left_camera
+    # - dingo_right_camera
 sim_robot_prim_name: "dingo"
 sim_target_prim_name: "SM_FireExtinguisher_02"
 sim_proximity_threshold: 1                        # distance in meters to trigger stop

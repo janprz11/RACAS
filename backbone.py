@@ -7,6 +7,7 @@ from copy import copy, deepcopy
 from io import BytesIO
 import logging
 import os
+import re
 import threading
 from typing import Any
 import weakref
@@ -63,6 +64,7 @@ __all__ = [
     "MockVLM",
     "OllamaQwen27B",
     "Qwen27B",
+    "TensorRTQwen27B",
 ]
 
 _pipeline_locks: dict[int, threading.Lock] = dict()
@@ -1246,6 +1248,292 @@ class OllamaQwen27B(AbstractRemoteVLM):
         if not content:
             raise RuntimeError(f"Ollama returned no content: {data}")
         return content
+
+
+# ---------------------------------------------------------------------------
+# TensorRT Edge-LLM backend -- NVIDIA optimised inference via OpenAI API
+# ---------------------------------------------------------------------------
+
+
+class TensorRTQwen27B(AbstractRemoteVLM):
+    """Qwen 3.6-27B served by TensorRT Edge-LLM's OpenAI-compatible server.
+
+    The server is started automatically on first use if it is not already
+    running.  It stays alive for the lifetime of the process and is
+    terminated on exit via ``atexit``.
+
+    Uses NVFP4 quantisation.  Qwen 3.6 produces ``<think>`` reasoning by
+    default; these blocks are stripped from the conversation history (so
+    intermediate calls like monitor-query generation don't pollute context)
+    but returned to the caller so mindstorm can extract the reasoning.
+
+    The MODEL_ID is auto-detected from the running server via ``/v1/models``
+    so both the base and NVFP4 checkpoints work without code changes.
+
+    Environment variables:
+        ``TENSORRT_URL``   -- server address (default ``http://localhost:8000``)
+        ``TENSORRT_MODEL`` -- HF model id   (default ``nvidia/Qwen3.6-27B-NVFP4``)
+    """
+
+    TENSORRT_URL = os.environ.get("TENSORRT_URL", "http://localhost:8000")
+    TENSORRT_MODEL = os.environ.get(
+        "TENSORRT_MODEL", "nvidia/Qwen3.6-27B-NVFP4"
+    )
+    # MTP speculative decoding: set to a positive integer to enable
+    # (e.g. "3" for 3 speculative tokens).  Previously ~30 tok/s vs
+    # ~10 tok/s without.  Set to "" or "0" to disable.
+    TENSORRT_MTP_TOKENS = os.environ.get("TENSORRT_MTP_TOKENS", "3")
+
+    # Class-level server process -- shared across all instances / clones.
+    _server_proc: "subprocess.Popen[bytes] | None" = None
+    _model_id: str | None = None
+
+    @classmethod
+    def _server_is_alive(cls) -> bool:
+        """Return True if the server is responding on its health endpoint."""
+        import urllib.request
+
+        try:
+            urllib.request.urlopen(
+                f"{cls.TENSORRT_URL}/v1/models", timeout=3
+            )
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _start_server(cls) -> None:
+        """Spawn ``tensorrt-edgellm-serve`` and block until it is ready."""
+        import atexit
+        import shutil
+        import subprocess
+        import time
+
+        exe = shutil.which("tensorrt-edgellm-serve")
+        if exe is None:
+            raise RuntimeError(
+                "tensorrt-edgellm-serve not found. "
+                "Install with: pip install 'tensorrt-edgellm[server]'"
+            )
+
+        # Parse port from URL
+        from urllib.parse import urlparse
+
+        port = str(urlparse(cls.TENSORRT_URL).port or 8000)
+
+        cmd = [
+            exe,
+            cls.TENSORRT_MODEL,
+            "--port", port,
+            "--log-level", "info",
+        ]
+        # MTP speculative decoding (~3x speedup on NVFP4)
+        mtp = cls.TENSORRT_MTP_TOKENS.strip()
+        if mtp and mtp != "0":
+            cmd += [
+                "--speculative-config",
+                '{"method":"mtp","num_speculative_tokens":' + mtp + '}',
+            ]
+        logging.info("Starting TensorRT Edge-LLM server: %s", " ".join(cmd))
+        cls._server_proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        atexit.register(cls._stop_server)
+
+        # Wait for the server to become ready (engine build can be slow
+        # on first launch).
+        deadline = time.monotonic() + 600  # 10-minute timeout
+        while time.monotonic() < deadline:
+            if cls._server_proc.poll() is not None:
+                # Process exited -- read whatever output it produced.
+                out = cls._server_proc.stdout.read().decode(errors="replace")
+                raise RuntimeError(
+                    f"TensorRT Edge-LLM server exited with code "
+                    f"{cls._server_proc.returncode}:\n{out[-2000:]}"
+                )
+            if cls._server_is_alive():
+                logging.info("TensorRT Edge-LLM server is ready.")
+                return
+            time.sleep(2)
+
+        cls._stop_server()
+        raise RuntimeError(
+            "TensorRT Edge-LLM server did not become ready within 10 minutes."
+        )
+
+    @classmethod
+    def _stop_server(cls) -> None:
+        """Terminate the managed server process if we started it."""
+        if cls._server_proc is not None and cls._server_proc.poll() is None:
+            logging.info("Stopping TensorRT Edge-LLM server (pid %d).",
+                         cls._server_proc.pid)
+            cls._server_proc.terminate()
+            try:
+                cls._server_proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                cls._server_proc.kill()
+            cls._server_proc = None
+
+    @property
+    def MODEL_ID(self) -> str:
+        if self._model_id is None:
+            import json
+            import urllib.request
+
+            try:
+                url = f"{self.TENSORRT_URL}/v1/models"
+                resp = urllib.request.urlopen(url, timeout=5)
+                data = json.loads(resp.read())
+                self._model_id = data["data"][0]["id"]
+            except Exception:
+                self._model_id = self.TENSORRT_MODEL
+        return self._model_id
+
+    # Regex to strip <think>...</think> blocks (Qwen 3.6 thinks by default).
+    _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+    def __call__(
+        self,
+        prompt: str,
+        image: "Image.Image | None" = None,
+        max_new_tokens: int = 256,
+        prefill: bool = False,
+        **kwargs: Any,
+    ) -> str:
+        # prefill is accepted for call-site compatibility with local VLM
+        # backends but ignored -- TensorRT Edge-LLM does not support
+        # assistant prefill via the OpenAI-compatible API.
+        # Cap max_new_tokens: the default engine KV cache is 8192 total
+        # (prompt + completion).  Requesting more than ~4096 completion
+        # tokens causes a 500 error when the prompt is non-trivial.
+        max_new_tokens = min(max_new_tokens, 4096)
+
+        # Build payload from history (same as AbstractRemoteVLM.__call__)
+        if hasattr(self, "history"):
+            payload = self.history
+        else:
+            payload = copy(self._history)
+        payload.append({"role": "user", "content": list()})
+        if image is not None:
+            payload[-1]["content"].append({"type": "image", "image": image})
+        payload[-1]["content"].append({"type": "text", "text": prompt})
+
+        response = self._send_payload(payload, max_new_tokens=max_new_tokens)
+
+        # Qwen 3.6 produces <think> blocks by default.  Strip them from
+        # the conversation history so intermediate reasoning (e.g. the
+        # monitor-query step) does not pollute context for later calls.
+        #
+        # When prefill=False (monitor-query generation), also strip <think>
+        # from the *returned* text -- the caller embeds it in the next
+        # prompt and <think> content there confuses the model.
+        #
+        # When prefill=True (controller response), return the full text so
+        # mindstorm._extract_thinking_content() can find the reasoning.
+        cleaned = self._THINK_RE.sub("", response).strip()
+        payload.append(
+            {"role": "assistant",
+             "content": [{"type": "text", "text": cleaned}]}
+        )
+        return response if prefill else cleaned
+
+    def _make_client(self) -> str:
+        """Return the base URL, starting the server first if needed."""
+        if not self._server_is_alive():
+            self._start_server()
+        return self.TENSORRT_URL
+
+    def _send_payload(
+        self, payload: list[dict[str, Any]], max_new_tokens: int = 256
+    ) -> str:
+        import json
+        import urllib.request
+
+        # convert internal payload to OpenAI chat completions format
+        # TensorRT Edge-LLM crashes with multiple system messages, so we
+        # merge everything into a single system message.
+        messages: list[dict[str, Any]] = []
+        system_parts: list[str] = []
+        for message in payload:
+            if message["role"] == "system":
+                system_parts.append(message["content"][0]["text"])
+            elif message["role"] == "user":
+                content = list()
+                for item in message["content"]:
+                    if item["type"] == "text":
+                        content.append({"type": "text", "text": item["text"]})
+                    elif item["type"] == "image":
+                        try:
+                            buffered = BytesIO()
+                            item["image"].save(buffered, format="PNG")
+                            encoded_image = base64.b64encode(
+                                buffered.getvalue()
+                            ).decode("utf-8")
+                            content.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/png;base64,{encoded_image}"
+                                    },
+                                }
+                            )
+                        except OSError as e:
+                            logging.warning(
+                                f"Failed to process image: {e}. Skipping image."
+                            )
+                            content.append(
+                                {
+                                    "type": "text",
+                                    "text": "[Image processing failed]",
+                                }
+                            )
+                messages.append({"role": "user", "content": content})
+            elif message["role"] == "assistant":
+                messages.append(
+                    {"role": "assistant", "content": message["content"][0]["text"]}
+                )
+
+        # Emit the single merged system message at the front.
+        if system_parts:
+            messages.insert(
+                0, {"role": "system", "content": "\n".join(system_parts)}
+            )
+
+        body: dict[str, Any] = {
+            "model": self.MODEL_ID,
+            "messages": messages,
+            "max_completion_tokens": max_new_tokens,
+        }
+        decoding = getattr(self, "_decoding_params", {})
+        if decoding.get("temperature") is not None:
+            body["temperature"] = decoding["temperature"]
+        if decoding.get("top_p") is not None:
+            body["top_p"] = decoding["top_p"]
+        if decoding.get("seed") is not None:
+            body["seed"] = decoding["seed"]
+
+        url = f"{self._client}/v1/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = urllib.request.urlopen(req, timeout=300)
+        data = json.loads(resp.read())
+
+        msg = data.get("choices", [{}])[0].get("message", {})
+        # Some OpenAI-compatible servers split reasoning into a separate
+        # field; recombine so the caller sees the full <think>...<result>
+        # output.
+        reasoning = msg.get("reasoning_content") or ""
+        content = msg.get("content") or ""
+        if reasoning:
+            full = "<think>\n" + reasoning + "\n</think>\n" + content
+        else:
+            full = content
+        if not full:
+            raise RuntimeError(f"TensorRT Edge-LLM returned no content: {data}")
+        return full
 
 
 # ---------------------------------------------------------------------------
