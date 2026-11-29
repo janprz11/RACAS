@@ -1,0 +1,53 @@
+defaults:
+    - Dingo_simulation
+    - _self_
+
+# TensorRT Edge-LLM with NVFP4 + MTP (~30 tok/s).
+model: "TensorRTQwen27B"
+# model: "MockLLM"                                   # infrastructure testing
+# algorithm: "mindstorm_random"                      # random action baseline
+
+# R11b: batched simulation config -- uses the generated batched USD scene
+sim_usd_path: "/home/dylanashley/Documents/Projects/robot-project/Simulations/Dingo_obstacle_batched.usd"
+sim_graph_path: "/Graphs/differential_controller"
+
+# batched episode settings
+batch:
+    enabled: true
+    k: 2
+    slot_spacing: 100.0
+    slot_prefix: "slot_{i}"
+    recycle_episodes: true
+
+# task: visual approach so episodes terminate
+task:
+    type: "visual_approach"
+    goal_distance: 1.0
+    task_step_budget: 150
+    initial_conditions:
+        robot_x_min: -7.5
+        robot_x_max: 8.0
+        robot_y_min: -10.0
+        robot_y_max: 16.5
+        robot_z: 0.0
+        robot_clearance: 1.0
+        min_spawn_distance: 5.0
+        randomize_target: false
+        target_pose: ~
+
+# decoding parameters (OpenAI API defaults; override per-experiment)
+decoding:
+    temperature: 1.0
+    top_p: 1.0
+
+# R3: action-distribution readout (extra forward pass per step)
+action_readout:
+    enabled: true
+
+num_episodes: 10
+episode_seed: ~
+runtime: 1440
+sleep: 0
+debug: false
+save_logs: true
+sim_headless: true

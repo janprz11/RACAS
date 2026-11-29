@@ -1,0 +1,209 @@
+# === run mode ===
+mode: "episode"                                   # "episode" (default), "probe" (R13), "noise_floor" (R15)
+
+# === algorithm defaults ===
+algorithm: "mindstorm"                            # algorithm to use; "mindstorm" or "mindstorm_random"
+model: "Qwen27B"                             # model to use; ["ChatGPT", "ChatGPT55", "ChatGPT56Sol", "Llama11B", "Llama11B_FP8", "Qwen27B", "MockLLM", "MockVLM"]
+# R2: per-role model overrides (null = use 'model' for all roles)
+model_controller: ~                               # controller model override
+model_monitor: ~                                  # monitor model override
+model_curator: ~                                  # curator model override
+runtime: 120                                      # time to run for in minutes
+sleep: 1                                          # time to sleep for between actions
+num_episodes: 100                                 # number of episodes to run
+n_monitor_runs: 1                                 # number of monitor runs per step
+save_step_counts: True                           # toggles saving the steps per episode (logs/<timestamp>/step_counts.npy; override with step_counts_outfile)
+save_logs: True                                  # toggles saving run logs (JSONL, CSV, images)
+debug: True                                       # toggles per-step debug image saves and prints
+use_memory: True                                  # ablation: set False to keep no environment memory at all
+                                                   # when False, acts as alias disabling use_registry, use_action_history, and use_previous_reasoning
+use_registry: True                                 # M3: enable the landmark registry in the controller prompt
+use_action_history: True                           # M3: enable the action history in the controller prompt
+use_previous_reasoning: True                       # M2/M3: inject previous step's <think> reasoning into the next prompt
+persistent_memory: False                          # persist the landmark memory across runs (memory/<interface>.json; override with memory_file)
+clear_action_history: False                       # discard the persisted action history at startup (landmarks are kept); one-shot: run once with clear_action_history=true
+
+# === ablation switches (R16) ===
+use_reasoning: true                               # R16: enable <think> reasoning block in controller output
+max_reasoning_tokens: ~                           # R16: cap on reasoning length injected into next step (null = no cap; approximate: chars ~= tokens*4)
+action_history_k: ~                               # R16: truncate action history in prompt to last k entries (null = full history)
+use_full_history: false                           # R16: replace registry with full interaction history in the controller prompt
+
+log_level: "INFO"                                 # how verbose the logging should be
+log_suffix: ""                                    # appended to the run log dir name (logs/<timestamp><suffix>) and the distance log (distance_log<suffix>.csv)
+api_retry_attempts: 5                             # per-step retries when the model API returns a transient error (5xx, timeout, rate limit)
+api_retry_delay: 60                               # seconds to wait between those retries
+
+# === decoding parameters (M5) ===
+# These reproduce the original provider-default behaviour.  Study configs
+# should set them explicitly.  Per-role overrides use decoding_controller,
+# decoding_monitor, decoding_curator keys with the same sub-keys.
+decoding:
+    temperature: ~                                 # null = provider default (OpenAI: 1.0)
+    top_p: ~                                       # null = provider default (OpenAI: 1.0)
+
+# R2: per-role decoding overrides (null = use global 'decoding')
+decoding_controller: ~
+decoding_monitor: ~
+decoding_curator: ~
+
+
+# === action-set variants (R10) ===
+# Per-action step counts.  null = use sim_action_steps with original
+# multipliers (forward/backward x2, rotate x1).  Set to a dict of
+# {action_name: steps} for custom magnitudes (e.g. small/large variants).
+sim_action_steps_per_action: ~
+# Example two-magnitude variant:
+# sim_action_steps_per_action:
+#     move_forward_small: 60
+#     move_forward_large: 180
+#     move_backward_small: 60
+#     move_backward_large: 180
+#     rotate_left_small: 30
+#     rotate_left_large: 90
+#     rotate_right_small: 30
+#     rotate_right_large: 90
+
+# === simulation delay (R7) ===
+sim_delay:
+    mode: "zero"                                       # "zero", "fixed", "scaled_latency"
+    frames: 0                                          # frames for "fixed" mode
+    scale: 1.0                                         # multiplier for "scaled_latency" mode
+sim_physics_dt: 0.016667                               # physics timestep in seconds (1/60 s)
+
+# === task abstraction (R9) ===
+task:
+    type: ~                                            # null, "visual_approach", "station_keeping"
+    goal_distance: 1.0                                 # meters (visual_approach)
+    require_bearing: false                             # require facing the target (visual_approach)
+    bearing_threshold_deg: 30.0                        # degrees (visual_approach)
+    task_step_budget: 100                              # max steps per episode
+    initial_conditions:                                # initial-condition sampling bounds
+        robot_x_min: -5.0
+        robot_x_max: 5.0
+        robot_y_min: -5.0
+        robot_y_max: 5.0
+        robot_z: 0.0
+        target_pose: ~                                 # null = use scene default
+    setpoint: ~                                        # station_keeping set-point {x, y, z}
+    deviation_threshold: 0.5                           # meters (station_keeping)
+    # R9: moving-target and path-following task parameters
+    path_type: ~                                       # "straight", "circular", "sinusoidal", "random_walk"
+    path_params: {}                                    # passed to trajectory constructor
+    tracking_threshold: 1.5                            # meters (moving_target_following success threshold)
+    waypoints: ~                                       # list of {x, y} for path_following
+episode_seed: 42                                       # base seed for IC sampling
+
+# === parsing (M7) ===
+parse_mode: "strict"                               # "strict" = exact action name inside <result>; "legacy" = last-token fallback
+parse_max_reasks: 1                                # bounded re-asks on parse failure before terminating the episode
+
+# === settle check (M6) ===
+settle:
+    enabled: False                                 # enable settle check after actions (Isaac Sim only)
+    linear_threshold: 0.01                         # m/s
+    angular_threshold: 0.01                        # rad/s
+    max_frames: 120                                # max frames to wait for settle
+    log_velocities: True                           # log velocities every step
+
+# === action distribution readout (R3) ===
+action_readout:
+    enabled: false                                 # master switch; requires a local VLM backend
+    mode: "single"                                 # "single", "rao_blackwell", "no_reasoning"
+    n_samples: 8                                   # reasoning samples for rao_blackwell mode
+    label_permutation: false                       # measure label-order bias
+    label_permutation_seed: ~                      # null = random; set for reproducibility
+
+# === policy probe (R13) ===
+probe:
+    mode: "sample"                                 # "sample", "grid", "explicit"
+    n_points: 20                                   # number of probe points
+    n_controller_calls: 1                          # N_c: controller calls per point
+    n_monitor_runs: 1                              # N_m: monitor runs per point
+    use_r3_readout: false                          # use R3 readout instead of N_c calls
+    context:                                       # default agent context for all points
+        registry: ~                                # null = empty registry
+        action_history: ~                          # null = default reset entry
+        previous_reasoning: ~                      # null = default
+        step: 0
+    grid:                                          # settings for mode="grid"
+        range_min: 1.0
+        range_max: 5.0
+        range_steps: 5
+        bearing_min: -180.0
+        bearing_max: 180.0
+        bearing_steps: 8
+        target_position: {x: 0.0, y: 0.0, z: 0.0}
+        robot_z: 0.0
+    seed: 42
+    log_dir: ~                                     # null = auto-generate
+
+# === noise-floor runner (R15) ===
+noise_floor:
+    n_repetitions: 10                              # M: number of repetitions
+    freeze_monitors: false                         # reuse monitor descriptions across reps
+    freeze_reasoning: false                        # reuse reasoning across reps
+    use_r3_readout: false                          # use R3 readout
+    source: "sample"                               # "sample", "explicit", "logged"
+    logged_run: ~                                  # path to logged run (for source="logged")
+    logged_step: ~                                 # step to replay (for source="logged")
+    decoding_seeds: ~                              # null = auto-generate from seed
+    seed: 42
+    log_dir: ~                                     # null = auto-generate
+
+# === prompt file defaults ===
+
+controller_to_monitor_prompt_file:
+    "prompts/controller_to_monitor_prompt.txt"
+controller_to_response_prompt_file:
+    "prompts/controller_to_response_prompt.txt"
+monitor_system_prompt_file:
+    "prompts/monitor_system_prompt.txt"
+memory_curator_prompt_file:
+    "prompts/memory_curator.txt"
+parser_prompt_file: "prompts/parser_prompt.txt"
+memory_update_prompt_file: "prompts/memory_update_prompt.txt"
+meta_analysis_prompt_file: "prompts/meta_analysis_prompt.txt"
+command_execution_event_file:
+    "prompts/command_execution_event.txt"
+object_detection_event_file:
+    "prompts/object_detection_event.txt"
+
+# === perturbation framework (R12) ===
+perturbations:
+    enabled: false
+    seed: 42
+    schedule: []
+    # Example entry:
+    # - step: 5
+    #   type: "actuator_drop"
+    #   point: "before_execute"
+    #   params: {replacement: "no_op"}
+
+# === hidden-state capture (R4) ===
+hidden_state_capture:
+    enabled: false
+    layers: []                                         # e.g. [0, 12, 24, 31]
+    dtype: "float16"
+
+# === caching and component freezing (R14) ===
+cache:
+    enabled: false
+    cache_dir: ~                                       # null = in-memory only
+    freeze:
+        monitor: false
+        controller: false
+        curator: false
+    counterfactual:
+        enabled: false
+        source_run: ~
+        source_step: ~
+        modifications: {}
+
+# === lockstep batched episodes (R11b) ===
+batch:
+    enabled: false
+    k: 1                                               # number of parallel slots (max 8)
+    slot_spacing: 100.0                                # meters between slot origins (for IC offset)
+    slot_prefix: "slot_{i}"                            # naming template for USD prim prefixes
+    recycle_episodes: true                             # start new episode when a slot finishes

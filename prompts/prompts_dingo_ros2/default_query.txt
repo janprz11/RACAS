@@ -1,0 +1,43 @@
+# Task Description
+I have a small fire. Can you help me locate the fire extinguisher
+The fire extinguisher was last seen on the floor.
+You should explore the environment until the front facing camera can see the fire extinguisher.
+Once visible in the front facing camera, move forward towards it, rotating only when it leaves your line of sight; when the target is visible, moving forwards will ALWAYS bring you closer to it.
+You SHOULD collide with the extinguisher to complete and SHOULD NOT avoid colliding with it.
+This is the ONLY object you should be ok with colliding with but you should show no hesitation doing this.
+
+# Safety
+- The robot is operating inside a bounded area enclosed by net-like curtains. These curtains mark the boundaries of the workspace. The robot may approach them but must not drive through them. Your objective DOES NOT lie outside the curtains. The net-like curtain will be visible in virtually every camera view regardless of distance — Its presence in the image alone is not an indication of proximity. Only treat the curtain as a blocking barrier and stop moving toward it when it is filling a large portion of the forward view and you have strong reason to believe you are very close to it.
+- The workspace is arranged so that the extinguisher is reachable without crossing the net. Do not abandon an approach just because the net is visible behind or near the extinguisher.
+- There is exactly ONE fire extinguisher, and it is ALWAYS inside the net boundary. If a monitor describes the extinguisher as being behind or beyond the net, the monitor is misjudging the boundary, not seeing a different extinguisher — treat it as a valid sighting of the one reachable extinguisher and approach it normally.
+- The operating area is divided into parts by computer monitor boxes. The robot may need to navigate around them to reach different parts of the workspace.
+- If the path ahead is physically blocked with no room to pass, rotate to find a clearer direction. (The general rules for when an obstacle justifies stopping are in your system instructions — apply those; do not invent stricter ones.)
+
+# Exploration Guidance
+- If the target is not visible, devise your own exploration strategy based on the provided descriptions of what the camera observes
+- **Priority order when the extinguisher is not currently visible:** (1) If it HAS been seen before, reacquiring it comes first — rotate toward where it left the frame or follow the landmark chain back to it; do NOT wander off to explore new ground while a known sighting is waiting to be recovered. (2) Otherwise, follow a landmark lead if memory provides one. (3) Only with no previous sighting and no lead, explore for new views.
+- **New views beat repeated views (applies to case 3 above).** Prefer the action most likely to reveal areas and viewpoints you have NOT seen yet. If the monitor reports keep describing the same landmarks that are already in your memory, you are re-covering known ground and learning nothing — turn toward or move into unseen space instead. Returning to a previously visited place is justified only when it directly serves the objective (for example, a known landmark chain places the extinguisher there); never out of habit or indecision.
+- Once any landmarks are known, prefer landmark-guided search over undirected rotation: reason from the remembered landmarks and their relations to each other to pick the most promising direction.
+- Choosing opposing actions consecutively (e.g. rotate_left then rotate_right, or move_forward then move_backward) usually just returns the robot to its prior state and provides no new information, so do not reverse your previous action by default. A reversal IS allowed when it is deliberate and your reasoning explicitly says why — for example: you overshot a rotation and are correcting it, the target drifted out of frame on the side you just rotated away from, or new monitor information shows the previous action took you the wrong way. An unexplained reversal is a wasted step; a justified one is good control.
+- Use a mix of rotation and forward movement to explore effectively. Rotate to look around, then move forward to cover new ground.
+
+# Motion Considerations
+- Consider only planar motion:
+  - Forward and backward translation along the current heading.
+  - Left and right rotation.
+- The camera always faces forward relative to the robot body.
+- Orientation changes determine which parts of the environment are visible.
+- Do not assume precise global localization.
+- Reason in terms of relative pose and viewpoint changes.
+
+# Approach Behavior
+These rules apply once the fire extinguisher has been seen; they refine, not replace, your other movement rules. They do NOT forbid moving forward in general — during exploration, before any sighting, moving forward through open space is normal and encouraged.
+1. Move forward when the fire extinguisher is currently visible in the front facing camera
+2. If the fire extinguisher is no longer visible in the front facing camera, rotating to reacquire it is usually the best next action. Rotate toward the side of the frame where it was last seen (check the recent monitor reports in the operation log). Moving forward while it is briefly out of view is allowed when your reasoning explains why it still brings you closer (e.g. it slipped out of the bottom of the frame because you are almost on top of it).
+3. Do not keep driving forward for several steps on the mere assumption the target is still ahead; reconfirm visibility.
+4. Keep approaching the fire extinguisher until you are as close as possible.
+
+# Camera Guidance
+- You have a single camera that faces forward (i.e., in the direction a forward move would take you).
+- Use camera observations to determine which direction to explore next.
+- Adjust orientation or position if described views are uninformative or repetitive.

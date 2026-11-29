@@ -1,0 +1,9 @@
+Current step: {current_step}
+
+Known landmarks so far:
+{registry_summary}
+
+Latest interaction (controller query, camera monitor reports, and the chosen command):
+{current_item}
+
+Update the landmark registry based on this interaction. Output the JSON delta only.
