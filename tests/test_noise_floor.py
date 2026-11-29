@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from noise_floor import compute_variability, run_noise_floor
+from study.noise_floor import compute_variability, run_noise_floor
 
 
 # ---------------------------------------------------------------------------

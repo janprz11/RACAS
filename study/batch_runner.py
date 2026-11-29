@@ -181,7 +181,7 @@ def run_batch_readout(
     -------
     list[ReadoutResult] in the same order as *calls*.
     """
-    from action_readout import readout as _readout
+    from study.action_readout import readout as _readout
 
     # First, generate all responses to get reasoning traces
     batch_results = run_batch(vlm, calls)

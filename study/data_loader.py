@@ -6,7 +6,7 @@ per-step derived quantities for the closed-loop dynamics study.
 
 Usage::
 
-    from data_loader import load_run, enrich
+    from study.data_loader import load_run, enrich
 
     steps, episodes, events = load_run("logs/20261026T120000")
     steps = enrich(steps)

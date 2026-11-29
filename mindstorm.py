@@ -245,7 +245,7 @@ class Mindstorm:
             _has_processor = hasattr(self.pipeline, "_processor")
 
             if (_has_logits or _has_chat_logprobs) and _has_processor:
-                from action_readout import (
+                from study.action_readout import (
                     check_single_token_actions,
                     tokenize_actions,
                 )
@@ -309,7 +309,7 @@ class Mindstorm:
         if interface == "isaac_sim":
             camera_names = self.config.get("sim_cameras", [])
         elif interface == "bluerov":
-            from bluerov_interface import CAMERA_NAME
+            from interfaces.bluerov_interface import CAMERA_NAME
 
             camera_names = [CAMERA_NAME]
         elif interface == "dingo_ros2":
@@ -523,7 +523,7 @@ class Mindstorm:
         # R3: action-distribution readout (purely observational)
         action_distribution_result = None
         if self._r3_enabled and self._r3_token_map is not None:
-            from action_readout import readout as _readout
+            from study.action_readout import readout as _readout
             # payload for the readout; everything up to the assistant
             # response (the last history entry is the assistant message
             # that pipeline.__call__ just appended)

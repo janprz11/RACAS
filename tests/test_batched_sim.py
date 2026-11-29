@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from batched_sim import MAX_SLOTS, SlotConfig, SlotState
+from interfaces.batched_sim import MAX_SLOTS, SlotConfig, SlotState
 
 
 # ---------------------------------------------------------------------------

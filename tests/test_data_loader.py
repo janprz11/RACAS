@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from data_loader import (
+from study.data_loader import (
     _flatten_record,
     _match_landmarks,
     add_action_entropy,

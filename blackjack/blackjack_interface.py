@@ -1,7 +1,7 @@
 # -*- coding: ascii -*-
 
-from blackjack_modified_goal import BlackjackEnv
-from blackjack_wrapper import BlackjackWrapper
+from blackjack.blackjack_modified_goal import BlackjackEnv
+from blackjack.blackjack_wrapper import BlackjackWrapper
 import csv
 import numpy as np
 from PIL import Image

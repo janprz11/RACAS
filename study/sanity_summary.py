@@ -6,7 +6,7 @@ for quick sanity-checking of experiment runs.
 
 Usage::
 
-    from data_loader import load_run, enrich
+    from study.data_loader import load_run, enrich
     from sanity_summary import compute_summary, print_summary, plot_summary
 
     steps, episodes, events = load_run("logs/20261026T120000")
@@ -24,7 +24,7 @@ from typing import Any
 
 import pandas as pd
 
-from data_loader import add_reversal_flags
+from study.data_loader import add_reversal_flags
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +350,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # Import here so the module can be imported without data_loader's deps
-    from data_loader import enrich, load_run
+    from study.data_loader import enrich, load_run
 
     steps, episodes, _ = load_run(args.log_dir)
     if len(steps) > 0:

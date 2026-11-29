@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from batch_runner import (
+from study.batch_runner import (
     BatchCall,
     BatchResult,
     JobQueue,

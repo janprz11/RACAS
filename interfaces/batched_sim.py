@@ -230,7 +230,7 @@ class BatchedIsaacSimInterface:
 
         self.stage = omni.usd.get_context().get_stage()
         if self.config.get("debug", False):
-            from dump_scene_prims import dump_prims
+            from tools.dump_scene_prims import dump_prims
             dump_prims(self.stage)
 
         if not self.stage.GetPrimAtPath("/DistantLight"):

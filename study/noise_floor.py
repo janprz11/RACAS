@@ -17,7 +17,7 @@ import random
 import time
 from typing import Any, Callable
 
-from batch_runner import (
+from study.batch_runner import (
     BatchCall,
     JobQueue,
     report_throughput,
@@ -439,7 +439,7 @@ def _run_controller_only(
     action_distribution = None
     action_distribution_detail = None
     if mindstorm._r3_enabled and mindstorm._r3_token_map is not None:
-        from action_readout import readout as _readout
+        from study.action_readout import readout as _readout
         readout_payload = list(mindstorm.pipeline.history[:-1])
         action_distribution_result = _readout(
             vlm=mindstorm.pipeline,

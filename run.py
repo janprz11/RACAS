@@ -119,27 +119,27 @@ class Brain:
         interface_name = self.config.get("interface")
         if interface_name == "alhakami_limb":
             print("Initializing Brain in ALHAKAMI LIMB mode")
-            from Alhakami_limb import AlhakamLimbInterface
+            from interfaces.Alhakami_limb import AlhakamLimbInterface
 
             self.interface = AlhakamLimbInterface(config)
         elif interface_name == "blackjack":
             print("Initializing Brain in BLACKJACK mode")
-            from blackjack_interface import BlackjackInterface
+            from blackjack.blackjack_interface import BlackjackInterface
 
             self.interface = BlackjackInterface(config)
         elif interface_name == "bluerov":
             print("Initializing Brain in BLUEROV mode")
-            from bluerov_interface import BlueROVInterface
+            from interfaces.bluerov_interface import BlueROVInterface
 
             self.interface = BlueROVInterface(config)
         elif interface_name == "dingo_ros2":
             print("Initializing Brain in DINGO ROS2 mode")
-            from dingo_ros2_interface import DingoROS2Interface
+            from interfaces.dingo_ros2_interface import DingoROS2Interface
 
             self.interface = DingoROS2Interface(config)
         elif interface_name == "isaac_sim":
             print("Initializing Brain in ISAAC SIM mode")
-            from isaac_sim_interface import IsaacSimInterface
+            from interfaces.isaac_sim_interface import IsaacSimInterface
 
             self.interface = IsaacSimInterface(config)
         else:
@@ -285,7 +285,7 @@ class Brain:
         # the normal episode loop entirely
         run_mode = self.config.get("mode", "episode")
         if run_mode == "probe":
-            from policy_probe import run_probe
+            from study.policy_probe import run_probe
             mindstorm = Mindstorm(self.config)
             result = run_probe(
                 self.config, mindstorm,
@@ -299,7 +299,7 @@ class Brain:
             mindstorm.close()
             return
         if run_mode == "noise_floor":
-            from noise_floor import run_noise_floor
+            from study.noise_floor import run_noise_floor
             mindstorm = Mindstorm(self.config)
             result = run_noise_floor(
                 self.config, mindstorm,
@@ -746,7 +746,7 @@ class Brain:
 
     def run_batched(self) -> None:
         # R11b: lockstep batched episodes with K parallel robot slots
-        from batched_sim import BatchedIsaacSimInterface
+        from interfaces.batched_sim import BatchedIsaacSimInterface
 
         batch_cfg = self.config.get("batch", {}) or {}
         K = int(batch_cfg.get("k", 1))

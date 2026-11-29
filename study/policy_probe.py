@@ -22,7 +22,7 @@ import random
 import time
 from typing import Any, Callable
 
-from batch_runner import (
+from study.batch_runner import (
     BatchCall,
     JobQueue,
     report_throughput,
