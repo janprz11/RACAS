@@ -47,13 +47,6 @@ The robot is operating on the floor of a warehouse.
 
 {environment_memory}
 
-# Current Robot State
-{robot_position}
-
-# Your Previous Reasoning
-This is the reasoning behind your most recent command. If it states a plan (e.g. "once the target is visible again, drive forward"), continue that plan — or explicitly say why the new observations justify deviating from it. Do not silently start over each step.
-{previous_reasoning}
-
 # Operation Log
 {react_history}
 

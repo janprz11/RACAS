@@ -1,34 +1,12 @@
 # -*- coding: ascii -*-
-"""R11b: Lockstep batched episodes.
-
-Manages K independent robot+target+camera copies in a single Isaac Sim
-stage.  Each copy lives under a ``slot_{i}/`` prefix and has its own
-action graph, cameras, and physics bodies.  The shared ``World`` advances
-all slots in one ``step()`` call; only the active slot's graph variables
-are high during action execution.
-
-Usage::
-
-    from batched_sim import BatchedIsaacSimInterface
-
-    interface = BatchedIsaacSimInterface(config)
-    images = interface.get_all_camera_images()
-    interface.execute_command(slot_id=0, command="move_forward")
-    gt = interface.get_ground_truth(slot_id=0)
-"""
 
 from __future__ import annotations
 
+from color_print import cprint, BLUE, GRAY
 import dataclasses
+import logging
 import math
 from typing import Any
-
-from color_print import cprint, BLUE, GRAY
-
-# Isaac Sim imports are deferred to __init__ (after SimulationApp creation),
-# matching the pattern in isaac_sim_interface.py.
-
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +19,7 @@ MAX_SLOTS = 8
 
 @dataclasses.dataclass
 class SlotConfig:
-    """Prim paths and settings for one batched slot."""
+    # prim paths and settings for one batched slot
 
     slot_id: int
     prefix: str
@@ -53,7 +31,7 @@ class SlotConfig:
 
     @classmethod
     def from_base(cls, slot_id: int, config: dict[str, Any]) -> SlotConfig:
-        """Derive a slot config by prepending ``slot_{i}/`` to base names."""
+        # derive a slot config by prepending slot_{i}/ to base names
         batch_cfg = config.get("batch", {}) or {}
         prefix_template = batch_cfg.get("slot_prefix", "slot_{i}")
         prefix = prefix_template.replace("{i}", str(slot_id))
@@ -90,7 +68,7 @@ class SlotConfig:
 
 @dataclasses.dataclass
 class SlotState:
-    """Mutable runtime state for one slot."""
+    # mutable runtime state for one slot
 
     slot_id: int
     config: SlotConfig
@@ -133,7 +111,7 @@ class SlotState:
     )
 
     def reset_episode(self) -> None:
-        """Reset per-episode state for a new episode in this slot."""
+        # reset per-episode state for a new episode in this slot
         self.task_completed = False
         self.completion_reason = None
         self.step_count = 0
@@ -142,7 +120,7 @@ class SlotState:
         self.reset_frame_counter()
 
     def reset_frame_counter(self) -> None:
-        """R7: reset per-step frame counter."""
+        # R7: reset per-step frame counter
         self.frame_counter = {
             "action": 0,
             "camera_flush": 0,
@@ -156,12 +134,9 @@ class SlotState:
 # ---------------------------------------------------------------------------
 
 class BatchedIsaacSimInterface:
-    """R11b: manage K independent robot slots in one Isaac Sim stage.
-
-    Mirrors the ``IsaacSimInterface`` API but every method that touches
-    a specific robot takes a ``slot_id`` parameter.  The simulation
-    (``World``, ``SimulationApp``, ``stage``) is shared across all slots.
-    """
+    # R11b: manage K independent robot slots in one Isaac Sim stage;
+    # mirrors the IsaacSimInterface API but every method that touches
+    # a specific robot takes a slot_id parameter
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
@@ -209,7 +184,7 @@ class BatchedIsaacSimInterface:
             self._setup_slot(slot)
 
     def _initialize_simulation(self) -> None:
-        """Start SimulationApp and load the USD stage (once for all slots)."""
+        # start SimulationApp and load the USD stage once for all slots
         from isaacsim import SimulationApp
 
         sim_config = {
@@ -240,10 +215,6 @@ class BatchedIsaacSimInterface:
         if sim_config["headless"]:
             settings.set("/exts/omni.kit.renderer.core/present/enabled", False)
 
-        physics_seed = self.config.get("sim_physics_seed", None)
-        if physics_seed is not None:
-            settings.set("/physics/seed", int(physics_seed))
-
         import omni.usd
         from isaacsim.core.api import World
         from isaacsim.core.utils.stage import is_stage_loading
@@ -258,6 +229,9 @@ class BatchedIsaacSimInterface:
             print("Stage loaded", flush=True)
 
         self.stage = omni.usd.get_context().get_stage()
+        if self.config.get("debug", False):
+            from dump_scene_prims import dump_prims
+            dump_prims(self.stage)
 
         if not self.stage.GetPrimAtPath("/DistantLight"):
             distant_light = UsdLux.DistantLight.Define(
@@ -274,7 +248,7 @@ class BatchedIsaacSimInterface:
         print(f"R11b: Isaac Sim initialized with {self.k} slots", flush=True)
 
     def _setup_slot(self, slot: SlotState) -> None:
-        """Set up action graph, cameras, and proximity for one slot."""
+        # set up action graph, cameras, and proximity for one slot
         self._setup_slot_robot(slot)
         self._setup_slot_proximity(slot)
         self._setup_slot_cameras(slot)
@@ -282,7 +256,7 @@ class BatchedIsaacSimInterface:
         print(f"R11b: slot {slot.slot_id} ready", flush=True)
 
     def _setup_slot_robot(self, slot: SlotState) -> None:
-        """Bind one slot's action graph variables."""
+        # bind one slot's action graph variables
         import omni.graph.core as og
 
         cfg = slot.config
@@ -346,7 +320,7 @@ class BatchedIsaacSimInterface:
         )
 
     def _setup_slot_proximity(self, slot: SlotState) -> None:
-        """Find robot body and target prims for one slot."""
+        # find robot body and target prims for one slot
         from pxr import Usd, UsdGeom, UsdPhysics
         import numpy as np
 
@@ -354,7 +328,7 @@ class BatchedIsaacSimInterface:
 
         robot_root = None
         for prim in self.stage.Traverse():
-            # match by name AND verify it's under the slot prefix
+            # match by name and verify it's under the slot prefix
             prim_path = str(prim.GetPath())
             if (
                 prim.GetName() == cfg.robot_prim_name
@@ -395,7 +369,7 @@ class BatchedIsaacSimInterface:
         )
 
     def _setup_slot_cameras(self, slot: SlotState) -> None:
-        """Initialize camera sensors for one slot."""
+        # initialize camera sensors for one slot
         from isaacsim.sensors.camera import Camera
         from pxr import UsdGeom
 
@@ -438,7 +412,7 @@ class BatchedIsaacSimInterface:
         # (called by __init__ after all slots are set up)
 
     def warmup(self) -> None:
-        """Warmup all cameras across all slots."""
+        # warm up all cameras across all slots
         import numpy as np
 
         print("R11b: warming up cameras...", flush=True)
@@ -461,21 +435,21 @@ class BatchedIsaacSimInterface:
         print(f"R11b: warmup complete ({status})", flush=True)
 
     # -------------------------------------------------------------------
-    # Physics step
+    # physics step
     # -------------------------------------------------------------------
 
     def step(self, category: str = "action") -> None:
-        """Advance simulation one frame (shared across all slots)."""
+        # advance simulation one frame (shared across all slots)
         if self.world is not None:
             self.world.step(render=True)
-            # increment frame counter for ALL slots (shared physics)
+            # increment frame counter for all slots (shared physics)
             for slot in self.slots:
                 slot.frame_counter[category] = (
                     slot.frame_counter.get(category, 0) + 1
                 )
 
     # -------------------------------------------------------------------
-    # Camera images
+    # camera images
     # -------------------------------------------------------------------
 
     def _placeholder_image(self):
@@ -485,7 +459,7 @@ class BatchedIsaacSimInterface:
         )
 
     def get_camera_images(self, slot_id: int) -> dict[str, Any]:
-        """Capture images from one slot's cameras."""
+        # capture images from one slot's cameras
         import numpy as np
         from PIL import Image
 
@@ -495,7 +469,7 @@ class BatchedIsaacSimInterface:
         return self._read_cameras(slot)
 
     def get_all_camera_images(self) -> dict[int, dict[str, Any]]:
-        """Capture images from all slots."""
+        # capture images from all slots
         # flush render for all cameras
         total_cameras = sum(len(s.cameras) for s in self.slots)
         for _ in range(total_cameras + 2):
@@ -507,7 +481,7 @@ class BatchedIsaacSimInterface:
         return all_images
 
     def _read_cameras(self, slot: "SlotState") -> dict[str, Any]:
-        """Read RGBA from each camera in a slot."""
+        # read RGBA from each camera in a slot
         import numpy as np
         from PIL import Image
 
@@ -531,7 +505,7 @@ class BatchedIsaacSimInterface:
         return images
 
     # -------------------------------------------------------------------
-    # Action execution
+    # action execution
     # -------------------------------------------------------------------
 
     def _set_variable(self, slot: SlotState, var: Any, state: bool) -> None:
@@ -539,7 +513,7 @@ class BatchedIsaacSimInterface:
             var.set(slot.graph_context, state)
 
     def execute_command(self, slot_id: int, command: str) -> str:
-        """Execute a command on one slot's robot."""
+        # execute a command on one slot's robot
         slot = self.slots[slot_id]
         slot.reset_frame_counter()
 
@@ -582,7 +556,7 @@ class BatchedIsaacSimInterface:
     def _wait_for_settle(
         self, slot: SlotState, settle_cfg: dict[str, Any]
     ) -> None:
-        """M6: wait for one slot's robot to settle."""
+        # M6: wait for one slot's robot to settle
         from pxr import UsdPhysics
 
         linear_thresh = settle_cfg.get("linear_threshold", 0.01)
@@ -618,7 +592,7 @@ class BatchedIsaacSimInterface:
         after_pose: dict[str, Any] | None,
         action_frames: int,
     ) -> dict[str, float] | None:
-        """R10: compute physical displacement and rotation."""
+        # R10: compute physical displacement and rotation
         if before_pose is None or after_pose is None:
             return None
         bp = before_pose["position"]
@@ -644,11 +618,11 @@ class BatchedIsaacSimInterface:
         }
 
     # -------------------------------------------------------------------
-    # Ground truth
+    # ground truth
     # -------------------------------------------------------------------
 
     def get_ground_truth(self, slot_id: int) -> dict[str, Any]:
-        """R6: read robot, target, and landmark poses for one slot."""
+        # R6: read robot, target, and landmark poses for one slot
         from pxr import Usd, UsdGeom, UsdPhysics
         import numpy as np
 
@@ -741,14 +715,182 @@ class BatchedIsaacSimInterface:
                     "prim_path": prim_path,
                 }
 
+        # warehouse bounding box (computed once, then cached)
+        if not hasattr(slot, "_warehouse_bbox"):
+            slot._warehouse_bbox = self._compute_warehouse_bbox(slot)
+        gt["warehouse_bbox"] = slot._warehouse_bbox
+
         # distance
         gt["distance_to_target"] = self.get_distance_to_target(slot_id)
         gt["settle_status"] = slot.last_settle_status
 
         return gt
 
+    def _compute_warehouse_bbox(self, slot: "SlotState") -> dict | None:
+        # compute the XY bounding box of the warehouse environment for a slot
+        from pxr import Usd, UsdGeom, Gf
+
+        # the warehouse lives under /{prefix}/Environment/warehouse
+        warehouse_path = f"/{slot.config.prefix}/Environment/warehouse"
+        warehouse_prim = self.stage.GetPrimAtPath(warehouse_path)
+        if not warehouse_prim.IsValid():
+            # single-slot (non-batched) layout
+            warehouse_prim = self.stage.GetPrimAtPath("/Environment/warehouse")
+        if not warehouse_prim.IsValid():
+            return None
+
+        bbox_cache = UsdGeom.BBoxCache(
+            Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]
+        )
+        total_bbox = Gf.BBox3d()
+        for prim in Usd.PrimRange(warehouse_prim):
+            if prim.IsA(UsdGeom.Mesh):
+                bbox = bbox_cache.ComputeWorldBound(prim)
+                total_bbox = Gf.BBox3d.Combine(total_bbox, bbox)
+
+        rng = total_bbox.ComputeAlignedRange()
+        if rng.IsEmpty():
+            return None
+
+        mn = rng.GetMin()
+        mx = rng.GetMax()
+        return {
+            "min": {"x": float(mn[0]), "y": float(mn[1]), "z": float(mn[2])},
+            "max": {"x": float(mx[0]), "y": float(mx[1]), "z": float(mx[2])},
+        }
+
+    def get_obstacle_zones(self, slot_id: int = 0) -> list[dict[str, float]]:
+        # return ground-level obstacle bounding boxes in slot-local coords
+        from pxr import Usd, UsdGeom
+
+        slot = self.slots[slot_id]
+        x_offset = slot.origin_offset.get("x", 0.0)
+
+        bbox_cache = UsdGeom.BBoxCache(
+            Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]
+        )
+
+        # roots to scan: /slot_X/World and /slot_X/Environment/warehouse
+        roots = []
+        for sub in ("World", "Environment/warehouse"):
+            path = f"/{slot.config.prefix}/{sub}"
+            prim = self.stage.GetPrimAtPath(path)
+            if prim.IsValid():
+                roots.append(prim)
+            # fallback for non-batched layout
+            path_nb = f"/{sub}"
+            prim_nb = self.stage.GetPrimAtPath(path_nb)
+            if prim_nb.IsValid() and prim_nb not in roots:
+                roots.append(prim_nb)
+
+        zones: list[dict[str, float]] = []
+        seen_paths: set[str] = set()
+
+        # non-obstacle prim name fragments to skip
+        _SKIP_NAMES = (
+            "Environment",      # top-level environment container
+            "warehouse",        # container prim for entire warehouse
+            "GroundPlane",      # ground collision plane (huge bbox)
+            "SM_floor",         # floor tiles
+            "FloorDecal",       # painted floor markings
+            "WallA",            # wall panels
+            "SM_Ceiling",       # ceiling panels
+            "SM_Light",         # light fixtures
+            "RectLight",        # rect area lights
+            "DistantLight",     # distant lights
+            "Camera",           # cameras
+            "FireExtinguisher",  # target object (handled by min_spawn_distance)
+            "PillarPartA_9M",   # 9m pillar beams (structural, span full rows)
+        )
+
+        # maximum XY extent (m) for a single obstacle; anything larger is
+        # a structural/container prim that slipped through the name filter
+        _MAX_OBSTACLE_SIZE = 5.0
+
+        for root in roots:
+            for prim in Usd.PrimRange(root):
+                ppath = str(prim.GetPath())
+                if ppath in seen_paths:
+                    continue
+
+                # skip the root prims themselves
+                if prim == root:
+                    continue
+
+                # skip non-geometric or deeply nested prims
+                if not prim.IsA(UsdGeom.Xformable):
+                    continue
+                depth = ppath.count("/")
+                if depth < 2 or depth > 5:
+                    continue
+                if any(s in ppath for s in ("/Graphs/", "/Render/", "/Looks/")):
+                    continue
+
+                # skip non-obstacle geometry by name
+                prim_name = prim.GetName()
+                if any(skip in prim_name for skip in _SKIP_NAMES):
+                    continue
+
+                try:
+                    bbox = bbox_cache.ComputeWorldBound(prim)
+                    rng = bbox.ComputeAlignedRange()
+                    if rng.IsEmpty():
+                        continue
+                except Exception:
+                    continue
+
+                mn = rng.GetMin()
+                mx = rng.GetMax()
+
+                # ground-level filter: skip objects whose base is above 0.5 m
+                if mn[2] > 0.5:
+                    continue
+
+                cx = (float(mn[0]) + float(mx[0])) / 2.0 - x_offset
+                cy = (float(mn[1]) + float(mx[1])) / 2.0
+                sx = float(mx[0]) - float(mn[0])
+                sy = float(mx[1]) - float(mn[1])
+
+                # skip tiny objects (< 0.05 m in both dims)
+                if sx < 0.05 and sy < 0.05:
+                    continue
+
+                # skip oversized bboxes (structural/container prims)
+                if sx > _MAX_OBSTACLE_SIZE or sy > _MAX_OBSTACLE_SIZE:
+                    logger.info(
+                        "get_obstacle_zones: skipping oversized prim %s "
+                        "(%.1f x %.1f m)", ppath, sx, sy,
+                    )
+                    continue
+
+                zones.append({"x": cx, "y": cy, "size_x": sx, "size_y": sy})
+                seen_paths.add(ppath)
+
+        # deduplicate zones with identical coordinates
+        unique: list[dict[str, float]] = []
+        seen_coords: set[tuple[float, ...]] = set()
+        for z in zones:
+            key = (round(z["x"], 3), round(z["y"], 3),
+                   round(z["size_x"], 3), round(z["size_y"], 3))
+            if key not in seen_coords:
+                seen_coords.add(key)
+                unique.append(z)
+
+        cprint(
+            f"get_obstacle_zones: found {len(unique)} ground-level zones "
+            f"({len(zones)} before dedup)",
+            color=GRAY,
+            flush=True,
+        )
+        for z in unique:
+            logger.info(
+                "  zone: x=%.2f y=%.2f size=%.2f x %.2f",
+                z["x"], z["y"], z["size_x"], z["size_y"],
+            )
+        return unique
+
     def get_distance_to_target(self, slot_id: int) -> float | None:
-        """Compute distance from robot to target for one slot."""
+        # compute distance from robot to target for one slot
         from pxr import Usd, UsdGeom
         import numpy as np
 
@@ -764,18 +906,12 @@ class BatchedIsaacSimInterface:
         return float(np.linalg.norm(robot_world_pos - slot.target_world_pos))
 
     # -------------------------------------------------------------------
-    # State reset
+    # state reset
     # -------------------------------------------------------------------
 
     @staticmethod
     def _teleport_xformable(prim, position, orient_quat_dict) -> None:
-        """Set translation and orientation on a prim, matching existing precision.
-
-        ``orient_quat_dict`` has keys ``w``, ``x``, ``y``, ``z``.
-        The method detects whether the prim already carries a ``quatf``
-        or ``quatd`` orient attribute and uses the matching precision so
-        that ``AddOrientOp`` never raises a type-mismatch error.
-        """
+        # set translation and orientation on a prim, matching existing precision
         from pxr import Gf, UsdGeom
 
         xformable = UsdGeom.Xformable(prim)
@@ -787,6 +923,16 @@ class BatchedIsaacSimInterface:
             type_name = str(orient_attr.GetTypeName())
             if "quatf" in type_name:
                 orient_prec = UsdGeom.XformOp.PrecisionFloat
+
+        # preserve existing scale (value + precision) before clearing
+        existing_scale = None
+        scale_prec = UsdGeom.XformOp.PrecisionFloat  # default
+        scale_attr = prim.GetAttribute("xformOp:scale")
+        if scale_attr and scale_attr.IsValid():
+            existing_scale = scale_attr.Get()
+            type_name = str(scale_attr.GetTypeName())
+            if "double" in type_name:
+                scale_prec = UsdGeom.XformOp.PrecisionDouble
 
         xformable.ClearXformOpOrder()
         xformable.AddTranslateOp().Set(position)
@@ -808,22 +954,25 @@ class BatchedIsaacSimInterface:
                 Gf.Quatd(q["w"], Gf.Vec3d(q["x"], q["y"], q["z"]))
             )
 
+        # re-apply scale if the prim originally had one
+        if existing_scale is not None:
+            xformable.AddScaleOp(precision=scale_prec).Set(existing_scale)
+
     def reset_state(
         self,
         slot_id: int,
         robot_pose: dict[str, Any] | None = None,
         target_pose: dict[str, Any] | None = None,
     ) -> None:
-        """R8: teleport one slot's robot and/or target.
-
-        Poses are in slot-local coordinates.  The slot root Xform
-        (from the batched USD scene) already carries the spatial offset,
-        so we must NOT add origin_offset here -- that would double it.
-        """
+        # R8: teleport one slot's robot and/or target;
+        # poses are in slot-local coordinates
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
         import numpy as np
 
         slot = self.slots[slot_id]
+
+        # pause physics so that PhysX re-reads USD transforms on resume
+        self.world.pause()
 
         if robot_pose is not None and slot.robot_body_path:
             prim = self.stage.GetPrimAtPath(slot.robot_body_path)
@@ -857,6 +1006,9 @@ class BatchedIsaacSimInterface:
             wpos = world_xform.ExtractTranslation()
             slot.target_world_pos = np.array([wpos[0], wpos[1], wpos[2]])
 
+        # resume physics; PhysX picks up the new transforms
+        self.world.play()
+
         slot.reset_episode()
 
         # let physics settle after teleport
@@ -864,7 +1016,7 @@ class BatchedIsaacSimInterface:
             self.step()
 
     def get_robot_position_str(self, slot_id: int) -> str:
-        """Human-readable robot position for one slot."""
+        # human-readable robot position for one slot
         gt = self.get_ground_truth(slot_id)
         rp = gt.get("robot_pose")
         if rp is None:
@@ -879,21 +1031,21 @@ class BatchedIsaacSimInterface:
         )
 
     def get_frame_counts(self, slot_id: int) -> dict[str, int]:
-        """R7: return frame counter for one slot."""
+        # R7: return frame counter for one slot
         return dict(self.slots[slot_id].frame_counter)
 
     def get_action_names(self) -> list[str]:
-        """R10: valid action names (same for all slots)."""
+        # R10: valid action names (same for all slots)
         if self.slots:
             return sorted(self.slots[0].action_defs)
         return []
 
     # -------------------------------------------------------------------
-    # Inference delay
+    # inference delay
     # -------------------------------------------------------------------
 
     def apply_inference_delay(self, slot_id: int) -> None:
-        """R7: advance simulation for inference delay (per-slot counter)."""
+        # R7: advance simulation for inference delay (per-slot counter)
         delay_cfg = self.config.get("sim_delay", {}) or {}
         mode = delay_cfg.get("mode", "zero")
         if mode == "zero":
@@ -912,7 +1064,7 @@ class BatchedIsaacSimInterface:
                 self.step(category="delay")
 
     # -------------------------------------------------------------------
-    # Lifecycle
+    # lifecycle
     # -------------------------------------------------------------------
 
     def close(self) -> None:

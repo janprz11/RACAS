@@ -1,18 +1,4 @@
 # -*- coding: ascii -*-
-"""R3: Action-distribution readout.
-
-Computes the Controller's probability distribution over admissible
-actions at the ``<result>`` token slot, using logits from a local model.
-The readout is purely observational -- it never changes the action the
-loop actually takes.
-
-Reasoning modes
----------------
-- ``single``        Use the reasoning the controller produced this step.
-- ``rao_blackwell``  Sample *N* independent reasoning traces, compute a
-                     distribution for each, store all *N*.
-- ``no_reasoning``   Skip reasoning; prefill directly to ``<result>``.
-"""
 
 from __future__ import annotations
 
@@ -20,53 +6,53 @@ import dataclasses
 import logging
 import math
 import random
+import re as _re
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Data structures
+# data structures
 # ---------------------------------------------------------------------------
 
 @dataclasses.dataclass(frozen=True)
 class ActionDistribution:
-    """Distribution over actions for a single reasoning trace."""
+    # distribution over actions for a single reasoning trace
 
     raw_logits: dict[str, float]
-    """action_name -> raw logit (unnormalised).  For multi-token scoring
-    this is the total log-probability, not a single logit value."""
+    # action_name -> raw logit (unnormalised); for multi-token scoring
+    # this is the total log-probability, not a single logit value
 
     probabilities: dict[str, float]
-    """action_name -> softmax probability (sums to 1 over actions)."""
+    # action_name -> softmax probability (sums to 1 over actions)
 
     method: str
-    """``"single_token"`` or ``"multi_token"``."""
+    # "single_token" or "multi_token"
 
     reasoning_text: str | None
-    """The ``<think>`` content used for this sample (``None`` for
-    ``no_reasoning`` mode)."""
+    # the <think> content used for this sample (None for no_reasoning mode)
 
 
 @dataclasses.dataclass
 class ReadoutResult:
-    """Aggregate readout result for one step."""
+    # aggregate readout result for one step
 
     mode: str
-    """``"single"``, ``"rao_blackwell"``, or ``"no_reasoning"``."""
+    # "single", "rao_blackwell", or "no_reasoning"
 
     samples: list[ActionDistribution]
-    """Length 1 for single/no_reasoning, *N* for rao_blackwell."""
+    # length 1 for single/no_reasoning, N for rao_blackwell
 
     mean_probabilities: dict[str, float]
-    """Averaged over samples."""
+    # averaged over samples
 
     label_permutation: list[str] | None
-    """If label-bias test was active, the permutation used."""
+    # if label-bias test was active, the permutation used
 
 
 # ---------------------------------------------------------------------------
-# Tokenisation check (called once at startup)
+# tokenisation check (called once at startup)
 # ---------------------------------------------------------------------------
 
 def check_single_token_actions(
@@ -74,25 +60,7 @@ def check_single_token_actions(
     action_names: list[str],
     prefill_context: str,
 ) -> dict[str, int | None]:
-    """Check whether each action name is a single token in context.
-
-    Parameters
-    ----------
-    processor
-        The HuggingFace processor / tokenizer.
-    action_names
-        Sorted list of valid action names.
-    prefill_context
-        A representative string ending with ``<result>`` -- the exact
-        byte sequence that precedes the action name in the generated
-        output.
-
-    Returns
-    -------
-    dict mapping action name to its token ID (if single-token) or
-    ``None`` (if multi-token).
-    """
-    # Tokenise the prefix once.
+    # check whether each action name is a single token in context
     prefix_ids = processor.tokenizer.encode(
         prefill_context, add_special_tokens=False,
     )
@@ -116,12 +84,31 @@ def check_single_token_actions(
     return result
 
 
+def tokenize_actions(
+    processor: Any,
+    action_names: list[str],
+    prefill_context: str,
+) -> dict[str, list[int]]:
+    # tokenize each action name in context; returns full ID sequences
+    prefix_ids = processor.tokenizer.encode(
+        prefill_context, add_special_tokens=False,
+    )
+    prefix_len = len(prefix_ids)
+    result: dict[str, list[int]] = {}
+    for name in action_names:
+        ids = processor.tokenizer.encode(
+            prefill_context + name, add_special_tokens=False,
+        )
+        result[name] = ids[prefix_len:]
+    return result
+
+
 # ---------------------------------------------------------------------------
-# Helpers
+# helpers
 # ---------------------------------------------------------------------------
 
 def _softmax(values: list[float]) -> list[float]:
-    """Numerically stable softmax over a list of floats."""
+    # numerically stable softmax over a list of floats
     m = max(values)
     exps = [math.exp(v - m) for v in values]
     s = sum(exps)
@@ -129,7 +116,7 @@ def _softmax(values: list[float]) -> list[float]:
 
 
 def _build_continuation(reasoning_text: str | None) -> str:
-    """Build the assistant continuation string up to ``<result>``."""
+    # builds the assistant continuation string up to <result>
     if reasoning_text is None:
         # no_reasoning mode: empty think block
         return "<think>\n</think>\n<result>"
@@ -141,9 +128,7 @@ def _tokenise_action_in_context(
     continuation_base: str,
     action_name: str,
 ) -> list[int]:
-    """Return the token IDs for *action_name* when appended to
-    *continuation_base* (the continuation up to and including
-    ``<result>``)."""
+    # returns the token IDs for action_name when appended to continuation_base
     base_ids = processor.tokenizer.encode(
         continuation_base, add_special_tokens=False,
     )
@@ -154,7 +139,7 @@ def _tokenise_action_in_context(
 
 
 # ---------------------------------------------------------------------------
-# Distribution extraction
+# distribution extraction
 # ---------------------------------------------------------------------------
 
 def extract_distribution(
@@ -164,34 +149,14 @@ def extract_distribution(
     action_names: list[str],
     token_map: dict[str, int | None],
 ) -> ActionDistribution:
-    """Extract the action distribution for one reasoning sample.
-
-    Parameters
-    ----------
-    vlm
-        An ``AbstractQwenVLM`` instance (must have ``_forward_logits``).
-    payload
-        Chat messages up to and including the user prompt (no assistant
-        response).
-    reasoning_text
-        The ``<think>`` content for this sample, or ``None`` for
-        no-reasoning mode.
-    action_names
-        Sorted list of valid action names.
-    token_map
-        Output of :func:`check_single_token_actions`.
-
-    Returns
-    -------
-    ActionDistribution
-    """
+    # extracts the action distribution for one reasoning sample
     import torch  # lazy import
 
     continuation_base = _build_continuation(reasoning_text)
     all_single = all(token_map.get(n) is not None for n in action_names)
 
     if all_single:
-        # ----- single-token path: one forward pass -----
+        # single-token path: one forward pass
         logits = vlm._forward_logits(payload, continuation_base)
         raw: dict[str, float] = {}
         for name in action_names:
@@ -207,7 +172,7 @@ def extract_distribution(
             reasoning_text=reasoning_text,
         )
 
-    # ----- multi-token path: one forward pass per action -----
+    # multi-token path: one forward pass per action
     log_probs: dict[str, float] = {}
     for name in action_names:
         action_token_ids = _tokenise_action_in_context(
@@ -218,16 +183,15 @@ def extract_distribution(
             log_probs[name] = float("-inf")
             continue
 
-        # Build continuation with the full action included.
+        # builds continuation with the full action included
         full_continuation = continuation_base + name
         logits = vlm._forward_logits(payload, full_continuation)
 
-        # We need log-probs at each position where an action token was
-        # generated.  A single forward pass over the full sequence gives
-        # logits at every position.  However, _forward_logits only
-        # returns the *last* position's logits.  For multi-token we need
-        # logits at multiple positions, so we call a special helper that
-        # returns all logits for the action-token span.
+        # needs log-probs at each position where an action token was
+        # generated; a single forward pass over the full sequence gives
+        # logits at every position, but _forward_logits only returns the
+        # last position's logits; for multi-token we call a special
+        # helper that returns all logits for the action-token span
         lp = _score_action_tokens(
             vlm, payload, continuation_base, name, action_token_ids,
         )
@@ -250,20 +214,14 @@ def _score_action_tokens(
     action_name: str,
     action_token_ids: list[int],
 ) -> float:
-    """Score a multi-token action via a single forward pass.
-
-    Builds the full continuation (reasoning + ``<result>`` + action),
-    runs one forward pass over the whole sequence, and gathers the
-    log-probability of each action token at its corresponding position.
-
-    Returns the total log-probability (sum of per-token log-probs).
-    """
+    # scores a multi-token action via a single forward pass; returns the
+    # total log-probability (sum of per-token log-probs)
     import torch  # lazy import
 
     full_continuation = continuation_base + action_name
 
-    # Build base prompt via chat template, then tokenise continuation
-    # separately to avoid the template modifying <think>/<result> tags.
+    # builds base prompt via chat template; tokenises continuation
+    # separately to avoid the template modifying <think>/<result> tags
     base_inputs = vlm._processor.apply_chat_template(
         list(payload),
         tokenize=True,
@@ -291,9 +249,9 @@ def _score_action_tokens(
     # logits shape: (1, seq_len, vocab_size)
     logits = outputs.logits[0].float()  # (seq_len, vocab_size)
 
-    # The action tokens are the last n_action_tokens tokens of the
-    # input.  For token at position i, its log-prob is determined by
-    # the logits at position i-1.
+    # the action tokens are the last n_action_tokens tokens of the
+    # input; for token at position i, its log-prob is determined by
+    # the logits at position i-1
     total_log_prob = 0.0
     for k in range(n_action_tokens):
         pos = seq_len - n_action_tokens + k  # position of the k-th action token
@@ -306,7 +264,142 @@ def _score_action_tokens(
 
 
 # ---------------------------------------------------------------------------
-# Top-level readout
+# chat-completion logprobs extraction (API backends)
+# ---------------------------------------------------------------------------
+
+def _locate_action_tokens(
+    logprobs_content: list[dict[str, Any]],
+) -> tuple[int, int, str] | None:
+    # finds the action name's token range in the logprobs stream; returns
+    # (start_idx, end_idx, action_name) or None if not found
+    text = ""
+    token_starts: list[int] = []
+    for entry in logprobs_content:
+        token_starts.append(len(text))
+        text += entry.get("token", "")
+
+    m = _re.search(r"<result>\s*([\w]+)", text)
+    if m is None:
+        return None
+
+    action_name = m.group(1)
+    action_char_start = m.start(1)
+    action_char_end = m.end(1)
+
+    start_idx: int | None = None
+    end_idx = len(logprobs_content)
+    for i, cs in enumerate(token_starts):
+        tok_len = len(logprobs_content[i].get("token", ""))
+        ce = cs + tok_len
+        if start_idx is None and ce > action_char_start:
+            start_idx = i
+        if cs >= action_char_end:
+            end_idx = i
+            break
+
+    if start_idx is None:
+        return None
+    return start_idx, end_idx, action_name
+
+
+def extract_distribution_from_chat_logprobs(
+    logprobs_content: list[dict[str, Any]],
+    action_names: list[str],
+    action_token_seqs: dict[str, list[int]],
+    reasoning_text: str | None = None,
+) -> ActionDistribution | None:
+    # builds an action distribution from chat-completion logprobs; for
+    # the generated action the total log-probability is exact (sum of
+    # per-token logprobs); for alternatives the probability is estimated
+    # using top_logprobs at the first diverging token
+    loc = _locate_action_tokens(logprobs_content)
+    if loc is None:
+        logger.warning("R3-chat: could not locate action tokens in logprobs")
+        return None
+
+    start_idx, end_idx, generated_action = loc
+    if generated_action not in action_token_seqs:
+        logger.warning(
+            "R3-chat: generated action %r not in action set", generated_action,
+        )
+        return None
+
+    n_action_tokens = end_idx - start_idx
+    generated_ids = [
+        logprobs_content[start_idx + k]["token_id"]
+        for k in range(n_action_tokens)
+    ]
+
+    log_probs: dict[str, float] = {}
+
+    for action_name in action_names:
+        action_ids = action_token_seqs[action_name]
+
+        if action_name == generated_action:
+            # exact total log-probability from per-token logprobs
+            lp = sum(
+                logprobs_content[start_idx + k]["logprob"]
+                for k in range(n_action_tokens)
+            )
+            log_probs[action_name] = lp
+            continue
+
+        # walks the token sequence: shared-prefix tokens reuse the
+        # generated logprobs; at the first divergence, checks
+        # top_logprobs for the alternative token and distributes the
+        # remaining probability uniformly among sibling actions
+        lp = 0.0
+        n_compare = min(n_action_tokens, len(action_ids))
+        diverged = False
+
+        for k in range(n_compare):
+            pos = start_idx + k
+            if k < len(action_ids) and action_ids[k] == generated_ids[k]:
+                lp += logprobs_content[pos]["logprob"]
+            else:
+                # divergence: looks in top_logprobs for the target token
+                target_id = action_ids[k] if k < len(action_ids) else None
+                found = False
+                if target_id is not None:
+                    for entry in logprobs_content[pos].get("top_logprobs", []):
+                        if entry.get("token_id") == target_id:
+                            lp += entry["logprob"]
+                            found = True
+                            break
+                if not found:
+                    lp += -50.0  # floor value
+
+                # uniform split over sibling actions that share the
+                # prefix through this position
+                prefix = action_ids[: k + 1]
+                siblings = sum(
+                    1 for n in action_names
+                    if action_token_seqs[n][: k + 1] == prefix
+                )
+                if siblings > 1:
+                    lp -= math.log(siblings)
+
+                diverged = True
+                break
+
+        if not diverged and len(action_ids) != n_action_tokens:
+            lp += -50.0
+
+        log_probs[action_name] = lp
+
+    probs_list = _softmax([log_probs[n] for n in action_names])
+    probs = dict(zip(action_names, probs_list))
+
+    return ActionDistribution(
+        raw_logits=log_probs,
+        probabilities=probs,
+        method="chat_logprobs",
+        reasoning_text=reasoning_text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# top-level readout
 # ---------------------------------------------------------------------------
 
 def readout(
@@ -318,36 +411,22 @@ def readout(
     n_samples: int = 8,
     existing_reasoning: str | None = None,
     label_permutation: list[str] | None = None,
+    action_token_seqs: dict[str, list[int]] | None = None,
+    controller_logprobs: dict[str, Any] | None = None,
 ) -> ReadoutResult:
-    """Compute the action-distribution readout.
-
-    Parameters
-    ----------
-    vlm
-        An ``AbstractQwenVLM`` instance.
-    payload
-        Chat messages up to and including the user prompt.
-    action_names
-        Sorted list of valid action names.
-    token_map
-        Output of :func:`check_single_token_actions`.
-    mode
-        ``"single"``, ``"rao_blackwell"``, or ``"no_reasoning"``.
-    n_samples
-        Number of reasoning samples for ``rao_blackwell``.
-    existing_reasoning
-        The ``<think>`` content from the current step (used by
-        ``single`` mode).
-    label_permutation
-        If provided, the action names in this order are used.
-
-    Returns
-    -------
-    ReadoutResult
-    """
+    # computes the action-distribution readout
     if label_permutation is not None:
         action_names = list(label_permutation)
 
+    # API-based path (chat-completion logprobs)
+    if action_token_seqs is not None and hasattr(vlm, "_readout_generate"):
+        return _readout_via_chat_logprobs(
+            vlm, payload, action_names, action_token_seqs,
+            mode, n_samples, existing_reasoning,
+            label_permutation, controller_logprobs,
+        )
+
+    # local-model path (direct logit access)
     if mode == "single":
         sample = extract_distribution(
             vlm, payload, existing_reasoning, action_names, token_map,
@@ -359,12 +438,12 @@ def readout(
         samples = []
         for i in range(n_samples):
             logger.info("R3: rao_blackwell sample %d/%d", i + 1, n_samples)
-            # Generate a reasoning trace by calling the model
+            # generates a reasoning trace by calling the model
             with vlm._lock:
                 response = vlm._send_payload(
                     payload, max_new_tokens=8192, prefill=True,
                 )
-            # Extract the thinking content
+            # extracts the thinking content
             think_match = re.search(
                 r"<think>(.*?)</think>", response, re.DOTALL,
             )
@@ -383,7 +462,101 @@ def readout(
     else:
         raise ValueError(f"Unknown readout mode: {mode!r}")
 
-    # Compute mean probabilities across samples
+    # computes mean probabilities across samples
+    mean_probs: dict[str, float] = {n: 0.0 for n in action_names}
+    for s in samples:
+        for n in action_names:
+            mean_probs[n] += s.probabilities.get(n, 0.0)
+    for n in action_names:
+        mean_probs[n] /= len(samples)
+
+    return ReadoutResult(
+        mode=mode,
+        samples=samples,
+        mean_probabilities=mean_probs,
+        label_permutation=label_permutation,
+    )
+
+
+def _readout_via_chat_logprobs(
+    vlm: Any,
+    payload: list[dict[str, Any]],
+    action_names: list[str],
+    action_token_seqs: dict[str, list[int]],
+    mode: str,
+    n_samples: int,
+    existing_reasoning: str | None,
+    label_permutation: list[str] | None,
+    controller_logprobs: dict[str, Any] | None,
+) -> ReadoutResult:
+    # readout implementation for API backends using chat-completion logprobs
+    samples: list[ActionDistribution] = []
+
+    if mode == "single":
+        content = (controller_logprobs or {}).get("content") or []
+        if content:
+            sample = extract_distribution_from_chat_logprobs(
+                content, action_names, action_token_seqs,
+                reasoning_text=existing_reasoning,
+            )
+        else:
+            logger.warning("R3-chat: no controller logprobs; making new call")
+            sample = None
+
+        if sample is None:
+            response, lp_data = vlm._readout_generate(payload)
+            content = (lp_data or {}).get("content") or []
+            think_match = _re.search(
+                r"<think>(.*?)</think>", response, _re.DOTALL,
+            )
+            reasoning = think_match.group(1).strip() if think_match else ""
+            sample = extract_distribution_from_chat_logprobs(
+                content, action_names, action_token_seqs,
+                reasoning_text=reasoning,
+            )
+
+        if sample is not None:
+            samples.append(sample)
+
+    elif mode == "rao_blackwell":
+        for i in range(n_samples):
+            logger.info("R3-chat: rao_blackwell sample %d/%d", i + 1, n_samples)
+            response, lp_data = vlm._readout_generate(payload)
+            content = (lp_data or {}).get("content") or []
+            think_match = _re.search(
+                r"<think>(.*?)</think>", response, _re.DOTALL,
+            )
+            reasoning = think_match.group(1).strip() if think_match else ""
+            sample = extract_distribution_from_chat_logprobs(
+                content, action_names, action_token_seqs,
+                reasoning_text=reasoning,
+            )
+            if sample is not None:
+                samples.append(sample)
+
+    elif mode == "no_reasoning":
+        response, lp_data = vlm._readout_generate(payload)
+        content = (lp_data or {}).get("content") or []
+        sample = extract_distribution_from_chat_logprobs(
+            content, action_names, action_token_seqs,
+            reasoning_text=None,
+        )
+        if sample is not None:
+            samples.append(sample)
+
+    else:
+        raise ValueError(f"Unknown readout mode: {mode!r}")
+
+    if not samples:
+        logger.warning("R3-chat: no valid samples; returning uniform")
+        uniform_p = 1.0 / len(action_names)
+        return ReadoutResult(
+            mode=mode,
+            samples=[],
+            mean_probabilities={n: uniform_p for n in action_names},
+            label_permutation=label_permutation,
+        )
+
     mean_probs: dict[str, float] = {n: 0.0 for n in action_names}
     for s in samples:
         for n in action_names:

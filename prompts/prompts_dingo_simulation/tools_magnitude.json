@@ -1,0 +1,34 @@
+[
+  {
+    "name": "move_forward_small",
+    "description": "Move the robot forward a small distance"
+  },
+  {
+    "name": "move_forward_large",
+    "description": "Move the robot forward a large distance"
+  },
+  {
+    "name": "move_backward_small",
+    "description": "Move the robot backward a small distance"
+  },
+  {
+    "name": "move_backward_large",
+    "description": "Move the robot backward a large distance"
+  },
+  {
+    "name": "rotate_left_small",
+    "description": "Rotate the robot to the left by a small angle"
+  },
+  {
+    "name": "rotate_left_large",
+    "description": "Rotate the robot to the left by a large angle"
+  },
+  {
+    "name": "rotate_right_small",
+    "description": "Rotate the robot to the right by a small angle"
+  },
+  {
+    "name": "rotate_right_large",
+    "description": "Rotate the robot to the right by a large angle"
+  }
+]

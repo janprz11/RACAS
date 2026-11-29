@@ -18,8 +18,6 @@ from image_upscale import (
 import json
 import logging
 from mindstorm import Mindstorm
-from step_log import StepRecord, EpisodeSummary, StepLogger
-from tasks import make_task
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 import openai
@@ -29,9 +27,12 @@ import pyapriltags
 import random
 import re
 import signal
+from step_log import StepRecord, EpisodeSummary, StepLogger
 import subprocess
+from tasks import make_task, _collides_with_zones
 import time
 from typing import Any
+import urllib.error
 import warnings
 
 TAG_ID = 29
@@ -67,6 +68,9 @@ _TRANSIENT_API_ERRORS = (
     openai.APIConnectionError,  # includes APITimeoutError
     openai.InternalServerError,
     openai.RateLimitError,
+    urllib.error.URLError,      # TensorRT / local server timeouts
+    ConnectionError,            # connection refused / reset
+    RuntimeError,               # TensorRT "returned no content"
 )
 
 
@@ -323,6 +327,13 @@ class Brain:
         step_counts = list()
         start_time = time.time()
 
+        # resolve episode seed before creating log dir so resolved_config
+        # captures the actual seed used
+        base_seed = self.config.get("episode_seed", None)
+        if base_seed is None:
+            base_seed = random.randint(0, 2**31 - 1)
+            self.config["episode_seed"] = base_seed  # log actual seed
+
         # create per-run JSONL log directory
         save_logs = self.config.get("save_logs", False)
         run_log_dir = None
@@ -348,7 +359,6 @@ class Brain:
         # multiple episodes with sampled initial conditions.  When no task is
         # present, num_episodes defaults to 1 for backward compatibility.
         num_episodes = self.config.get("num_episodes", 1) if task is not None else 1
-        base_seed = self.config.get("episode_seed", 42)
 
         # main control loop; runs until task completes, runtime expires, or
         # the operator stops the run with Ctrl+C (the intended way to end
@@ -375,7 +385,8 @@ class Brain:
 
                 # save log image immediately so it is on disk even if the program is interrupted
                 if save_logs:
-                    iter_image_name = f"iter_{global_step:03d}.png"
+                    _ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+                    iter_image_name = f"iter_{global_step:03d}_{_ts}.png"
                     stitched_img.save(os.path.join(run_log_dir, iter_image_name))
 
                 mindstorm.set_simulation_images(self.current_images)
@@ -734,7 +745,7 @@ class Brain:
         self._flush_memory(mindstorm)
 
     def run_batched(self) -> None:
-        """R11b: lockstep batched episodes with K parallel robot slots."""
+        # R11b: lockstep batched episodes with K parallel robot slots
         from batched_sim import BatchedIsaacSimInterface
 
         batch_cfg = self.config.get("batch", {}) or {}
@@ -747,6 +758,33 @@ class Brain:
         interface = BatchedIsaacSimInterface(self.config)
         interface.warmup()
 
+        # extract obstacle zones for spawn collision avoidance
+        obstacle_zones = interface.get_obstacle_zones(slot_id=0)
+        cprint(
+            f"R11b: {len(obstacle_zones)} obstacle exclusion zones loaded",
+            color=BLUE, flush=True,
+        )
+
+        # add target as an exclusion zone so robot doesn't spawn too close
+        task_cfg = self.config.get("task", {}) or {}
+        ic_cfg = task_cfg.get("initial_conditions", {}) or {}
+        min_spawn_dist = float(ic_cfg.get("min_spawn_distance", 0.0))
+        if min_spawn_dist > 0:
+            gt0 = interface.get_ground_truth(slot_id=0)
+            tp = (gt0 or {}).get("target_pose")
+            if tp is not None:
+                tpos = tp["position"]
+                slot_spacing = float(
+                    (self.config.get("batch", {}) or {}).get("slot_spacing", 100.0)
+                )
+                local_tx = tpos["x"] - slot_spacing * 0  # slot 0, offset is 0
+                obstacle_zones.append({
+                    "x": local_tx,
+                    "y": tpos["y"],
+                    "size_x": min_spawn_dist * 2,
+                    "size_y": min_spawn_dist * 2,
+                })
+
         # create K independent Mindstorm agents and tasks
         agents = [Mindstorm(self.config) for _ in range(K)]
         task = make_task(self.config)
@@ -756,7 +794,10 @@ class Brain:
                 if slot_tasks is not None:
                     slot_tasks._external_task = True
 
-        base_seed = self.config.get("episode_seed", 42)
+        base_seed = self.config.get("episode_seed", None)
+        if base_seed is None:
+            base_seed = random.randint(0, 2**31 - 1)
+            self.config["episode_seed"] = base_seed  # log actual seed
         num_episodes = self.config.get("num_episodes", 1) if task is not None else 1
         save_logs = self.config.get("save_logs", False)
         debug = self.config.get("debug", True)
@@ -770,33 +811,116 @@ class Brain:
         if save_logs:
             run_log_dir, _ = self._create_run_log_dir()
             run_id = os.path.basename(run_log_dir)
-            for i in range(K):
-                slot_dir = os.path.join(run_log_dir, f"slot_{i}")
-                os.makedirs(slot_dir, exist_ok=True)
-                slot_log_dirs[i] = slot_dir
-                slot_jsonl_paths[i] = os.path.join(slot_dir, "run.jsonl")
-                slot_step_loggers[i] = StepLogger(
-                    slot_dir, f"{run_id}_slot{i}"
+            # persist obstacle zones for post-hoc verification
+            zones_path = os.path.join(run_log_dir, "obstacle_zones.json")
+            with open(zones_path, "w") as f:
+                json.dump(obstacle_zones, f, indent=2)
+            cprint(f"R11b: obstacle zones -> {zones_path}", color=GRAY, flush=True)
+            def _init_slot_log(slot_id: int, episode_num: int) -> None:
+                # create a fresh log directory for slot_id's episode
+                slot_dir = os.path.join(
+                    run_log_dir, f"slot_{slot_id}_ep{episode_num}"
                 )
+                os.makedirs(slot_dir, exist_ok=True)
+                slot_log_dirs[slot_id] = slot_dir
+                slot_jsonl_paths[slot_id] = os.path.join(
+                    slot_dir, "steps.jsonl"
+                )
+                slot_step_loggers[slot_id] = StepLogger(
+                    slot_dir,
+                    f"{run_id}_slot{slot_id}_ep{episode_num}",
+                )
+
+            for i in range(K):
+                _init_slot_log(i, 1)
 
         # sample initial conditions and reset all slots
         slot_episode_count = [0] * K
+        slot_episode_seeds: list[int] = [0] * K
         slot_step_counts: list[list[int]] = [[] for _ in range(K)]
+
+        _MAX_SPAWN_RETRIES = 10
+
+        # Read spawn bounds for post-settle validation
+        _ic_cfg = (self.config.get("task", {}) or {}).get(
+            "initial_conditions", {}
+        ) or {}
+        _x_min = float(_ic_cfg.get("robot_x_min", -7.5))
+        _x_max = float(_ic_cfg.get("robot_x_max", 8.0))
+        _y_min = float(_ic_cfg.get("robot_y_min", -10.0))
+        _y_max = float(_ic_cfg.get("robot_y_max", 16.5))
+        _clearance = float(_ic_cfg.get("robot_clearance", 1.0))
+
+        def _post_settle_ok(i: int) -> bool:
+            # check if robot's actual position is in-bounds and clear
+            gt = interface.get_ground_truth(i)
+            actual = gt.get("robot_pose", {}).get("position", {})
+            offset_x = interface.slots[i].origin_offset.get("x", 0.0)
+            lx = actual.get("x", 0) - offset_x
+            ly = actual.get("y", 0)
+            if lx < _x_min or lx > _x_max or ly < _y_min or ly > _y_max:
+                return False
+            if _collides_with_zones(lx, ly, obstacle_zones, _clearance):
+                return False
+            return True
 
         def _reset_slot(i: int) -> None:
             slot_episode_count[i] += 1
             seed = base_seed + i + (slot_episode_count[i] - 1) * K
+            slot_episode_seeds[i] = seed
             if tasks[i] is not None:
                 tasks[i].reset()
-                ic = tasks[i].sample_initial_conditions(random.Random(seed))
-                interface.reset_state(
-                    i,
-                    robot_pose=ic.get("robot_pose"),
-                    target_pose=ic.get("target_pose"),
-                )
+                for spawn_attempt in range(_MAX_SPAWN_RETRIES):
+                    ic = tasks[i].sample_initial_conditions(
+                        random.Random(seed + spawn_attempt * 1000),
+                        exclusion_zones=obstacle_zones,
+                    )
+                    rp = ic.get("robot_pose")
+                    if rp:
+                        pos = rp.get("position", {})
+                        cprint(
+                            f"R11b: slot {i} spawn at "
+                            f"({pos.get('x', 0):.2f}, {pos.get('y', 0):.2f})",
+                            color=BLUE, flush=True,
+                        )
+                    interface.reset_state(
+                        i,
+                        robot_pose=rp,
+                        target_pose=ic.get("target_pose"),
+                    )
+                    # Accept if the post-settle position is in-bounds
+                    # and not inside an obstacle (don't care about drift
+                    # from the sampled position).
+                    if _post_settle_ok(i):
+                        gt = interface.get_ground_truth(i)
+                        ap = gt.get("robot_pose", {}).get("position", {})
+                        ox = interface.slots[i].origin_offset.get("x", 0.0)
+                        cprint(
+                            f"R11b: slot {i} settled at "
+                            f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f})",
+                            color=BLUE, flush=True,
+                        )
+                        break
+                    else:
+                        gt = interface.get_ground_truth(i)
+                        ap = gt.get("robot_pose", {}).get("position", {})
+                        ox = interface.slots[i].origin_offset.get("x", 0.0)
+                        cprint(
+                            f"WARNING: slot {i} post-settle position "
+                            f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f}) "
+                            f"out of bounds or in obstacle "
+                            f"(attempt {spawn_attempt + 1}) --retrying",
+                            color=YELLOW, flush=True,
+                        )
+                else:
+                    cprint(
+                        f"WARNING: slot {i} failed all {_MAX_SPAWN_RETRIES} "
+                        f"spawn attempts --using last position",
+                        color=YELLOW, flush=True,
+                    )
             else:
                 interface.reset_state(i)
-            agents[i].reset_state(step=0)
+            agents[i].reset_state(registry_dict={}, step=0)
 
         for i in range(K):
             _reset_slot(i)
@@ -805,13 +929,48 @@ class Brain:
         global_steps = [0] * K
         interrupted = False
 
+        def _to_local(pose: dict | None, slot_id: int) -> dict | None:
+            # convert a world-frame pose dict to slot-local coordinates
+            if pose is None:
+                return None
+            offset = interface.slots[slot_id].origin_offset
+            local = dict(pose)
+            if "position" in local:
+                p = dict(local["position"])
+                p["x"] = p["x"] - offset.get("x", 0.0)
+                p["y"] = p["y"] - offset.get("y", 0.0)
+                p["z"] = p["z"] - offset.get("z", 0.0)
+                local["position"] = p
+            return local
+
+        _loop_iter = 0
         try:
             while (
                 active
                 and time.time() - start_time < 60 * self.config["runtime"]
             ):
+                _loop_iter += 1
+                _elapsed = time.time() - start_time
+                _deadline = 60 * self.config["runtime"]
+                cprint(
+                    f"[DEBUG] loop iter {_loop_iter}: active={sorted(active)} "
+                    f"elapsed={_elapsed:.0f}s/{_deadline:.0f}s",
+                    color=GRAY, flush=True,
+                )
+
+                # R5: create step records early so wall_time spans the full step
+                step_records: dict[int, StepRecord] = {}
+                if save_logs and run_log_dir is not None:
+                    for i in sorted(active):
+                        step_records[i] = StepRecord(
+                            f"{os.path.basename(run_log_dir)}_slot{i}",
+                            global_steps[i] + 1,
+                        )
+
                 # 1. Capture: one render flush, read all K camera sets
+                cprint("[DEBUG] 1. Capturing camera images...", color=GRAY, flush=True)
                 all_images = interface.get_all_camera_images()
+                cprint(f"[DEBUG] 1. Done, got {len(all_images)} slot image sets", color=GRAY, flush=True)
 
                 # stitch and save per-slot debug images (mirrors non-batched runner)
                 slot_image_paths: dict[int, str] = {}
@@ -826,7 +985,8 @@ class Brain:
                             debug_path = f"debug_stitched_image_slot{i}.png"
                         stitched_img.save(debug_path)
                     if save_logs and i in slot_log_dirs:
-                        iter_image_name = f"iter_{global_steps[i] + 1:03d}.png"
+                        _ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+                        iter_image_name = f"iter_{global_steps[i] + 1:03d}_{_ts}.png"
                         iter_path = os.path.join(slot_log_dirs[i], iter_image_name)
                         stitched_img.save(iter_path)
                         slot_image_paths[i] = iter_path
@@ -838,10 +998,12 @@ class Brain:
                     )
 
                 # 2. Agent pipeline: serial over K slots
+                cprint("[DEBUG] 2. Running agent pipeline...", color=GRAY, flush=True)
                 responses: dict[int, str] = {}
                 inference_times: dict[int, float] = {}
                 for i in sorted(active):
                     global_steps[i] += 1
+                    cprint(f"[DEBUG] 2. slot {i} step {global_steps[i]}: calling LLM...", color=GRAY, flush=True)
                     try:
                         _t0 = time.time()
                         resp = call_with_api_retry(
@@ -851,6 +1013,7 @@ class Brain:
                         )
                         inference_times[i] = time.time() - _t0
                         responses[i] = resp
+                        cprint(f"[DEBUG] 2. slot {i}: got response in {inference_times[i]:.1f}s: {resp!r:.80}", color=GRAY, flush=True)
                     except ValueError as e:
                         if "parse_failure" in str(e):
                             cprint(
@@ -862,8 +1025,16 @@ class Brain:
                             active.discard(i)
                             continue
                         raise
+                    # wait for this agent's background memory update before
+                    # the next agent calls the LLM server, to avoid concurrent
+                    # requests that cause timeouts on single-GPU inference
+                    cprint(f"[DEBUG] 2. slot {i}: waiting for memory update...", color=GRAY, flush=True)
+                    agents[i]._wait_for_memory_updates()
+                    cprint(f"[DEBUG] 2. slot {i}: memory update done", color=GRAY, flush=True)
 
                 # 3. Execute: serial over K slots
+                cprint("[DEBUG] 3. Executing commands...", color=GRAY, flush=True)
+                exec_times: dict[int, float] = {}
                 for i in sorted(active):
                     if i not in responses:
                         continue
@@ -872,7 +1043,9 @@ class Brain:
                         tokens = command.split()
                         if tokens:
                             command = tokens[-1]
+                    _exec_t0 = time.time()
                     result = interface.execute_command(i, command)
+                    exec_times[i] = time.time() - _exec_t0
 
                     # R7: inference delay
                     interface._last_inference_wall_s = inference_times.get(i)
@@ -908,12 +1081,14 @@ class Brain:
                         self._append_jsonl(slot_jsonl_paths[i], entry)
 
                         # R5: structured step record
-                        rec = StepRecord(
-                            f"{os.path.basename(run_log_dir)}_slot{i}",
-                            global_steps[i],
-                        )
+                        rec = step_records[i]
                         rec.set("inference_wall_s", inference_times.get(i))
                         rec.set("slot_id", i)
+                        # R5: per-module latencies
+                        if i in inference_times:
+                            rec._latencies["agent_pipeline_s"] = round(inference_times[i], 4)
+                        if i in exec_times:
+                            rec._latencies["execution_s"] = round(exec_times[i], 4)
                         rec.set_agent_inputs(
                             proprioceptive_state=agents[i].robot_position_str,
                             visual_query=li.get("monitor_prompt"),
@@ -932,23 +1107,48 @@ class Brain:
                             action_distribution=li.get("action_distribution"),
                             parse_status=li.get("parse_status"),
                         )
+                        # R5: token usage from controller backend
+                        _usage = li.get("token_usage") or {}
+                        if _usage:
+                            rec.record_tokens(
+                                "controller",
+                                _usage.get("prompt_tokens", 0),
+                                _usage.get("completion_tokens", 0),
+                            )
                         rec.set_execution(
                             hal_command=responses[i],
                             action_magnitudes=mag,
-                            before_pose=interface.slots[i].last_before_pose,
-                            after_pose=interface.slots[i].last_after_pose,
+                            before_pose=_to_local(interface.slots[i].last_before_pose, i),
+                            after_pose=_to_local(interface.slots[i].last_after_pose, i),
                             executed_result=result if result else "Command executed",
                         )
                         gt_log = interface.get_ground_truth(i)
                         rec.set_ground_truth(
-                            robot_pose=gt_log.get("robot_pose"),
+                            robot_pose=_to_local(gt_log.get("robot_pose"), i),
                             robot_velocity=gt_log.get("robot_velocity"),
                             settle_status=gt_log.get("settle_status"),
-                            target_pose=gt_log.get("target_pose"),
-                            landmark_poses=gt_log.get("landmark_poses"),
+                            target_pose=_to_local(gt_log.get("target_pose"), i),
+                            landmark_poses={
+                                lbl: _to_local(lp, i)
+                                for lbl, lp in (gt_log.get("landmark_poses") or {}).items()
+                            },
                         )
                         rec.set_state(
                             registry_snapshot=agents[i].landmark_memory.to_dict(),
+                            curator_delta=getattr(
+                                agents[i], "_last_curator_delta", None
+                            ),
+                            curator_merge_result=(
+                                str(agents[i]._last_curator_result)
+                                if getattr(agents[i], "_last_curator_result", None)
+                                else None
+                            ),
+                            curator_start_time=getattr(
+                                agents[i], "_last_curator_start", None
+                            ),
+                            curator_end_time=getattr(
+                                agents[i], "_last_curator_end", None
+                            ),
                         )
                         if _task_info is not None:
                             rec.set("task", _task_info)
@@ -956,6 +1156,7 @@ class Brain:
                         slot_step_loggers[i].write_step(rec)
 
                     # 6. Check termination and recycle
+                    cprint(f"[DEBUG] 6. slot {i}: checking termination...", color=GRAY, flush=True)
                     terminated = False
                     if _task_info is not None and _task_info["is_terminated"]:
                         terminated = True
@@ -983,7 +1184,10 @@ class Brain:
                                 termination_reason=reason,
                                 steps=global_steps[i],
                                 censored=False,
-                                initial_state={},
+                                initial_state={
+                                    "episode_seed": slot_episode_seeds[i],
+                                    "slot_id": i,
+                                },
                             ))
 
                         if (
@@ -992,6 +1196,9 @@ class Brain:
                         ):
                             global_steps[i] = 0
                             _reset_slot(i)
+                            # new log directory for the recycled episode
+                            if save_logs and run_log_dir is not None:
+                                _init_slot_log(i, slot_episode_count[i])
                             cprint(
                                 f"R11b: slot {i} recycled -> episode "
                                 f"{slot_episode_count[i]}",
@@ -1000,7 +1207,20 @@ class Brain:
                         else:
                             active.discard(i)
 
+                cprint(f"[DEBUG] end of loop iter {_loop_iter}", color=GRAY, flush=True)
                 time.sleep(self.config.get("sleep", 0))
+
+            # loop exited normally
+            _elapsed = time.time() - start_time
+            _deadline = 60 * self.config["runtime"]
+            if not active:
+                cprint("[DEBUG] loop ended: all slots completed", color=GRAY, flush=True)
+            else:
+                cprint(
+                    f"[DEBUG] loop ended: runtime expired "
+                    f"({_elapsed:.0f}s >= {_deadline:.0f}s)",
+                    color=GRAY, flush=True,
+                )
 
         except KeyboardInterrupt:
             interrupted = True
@@ -1008,7 +1228,13 @@ class Brain:
                 "R11b: run interrupted - finalising logs...",
                 color=GRAY, flush=True,
             )
-        except BaseException:
+        except BaseException as e:
+            cprint(
+                f"[DEBUG] BaseException caught: {type(e).__name__}: {e}",
+                color=YELLOW, flush=True,
+            )
+            import traceback
+            traceback.print_exc()
             for agent in agents:
                 agent.close()
             interface.close()
@@ -1091,7 +1317,8 @@ class Brain:
                 cprint(f"Controller response: {controller_response}", color=GRAY)
 
                 if save_logs:
-                    iter_image_name = f"iter_{step:03d}.png"
+                    _ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+                    iter_image_name = f"iter_{step:03d}_{_ts}.png"
                     stitched_img.save(os.path.join(run_log_dir, iter_image_name))
                     entry = {
                         "iteration": step,
@@ -1285,7 +1512,7 @@ def main(config: DictConfig) -> None:
         else:
             raise ValueError(f"Unknown algorithm: {config['algorithm']}")
     except Exception as e:
-        # Print to stdout so the error is visible even when Hydra
+        # print to stdout so the error is visible even when Hydra
         # redirects stderr to its output directory
         import traceback
         cprint(f"FATAL: {type(e).__name__}: {e}", color=YELLOW, flush=True)

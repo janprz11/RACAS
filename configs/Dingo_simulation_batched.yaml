@@ -14,27 +14,40 @@ sim_graph_path: "/Graphs/differential_controller"
 # batched episode settings
 batch:
     enabled: true
-    k: 4
+    k: 2
     slot_spacing: 100.0
     slot_prefix: "slot_{i}"
-    recycle_episodes: false
+    recycle_episodes: true
 
 # task: visual approach so episodes terminate
 task:
     type: "visual_approach"
     goal_distance: 1.0
-    task_step_budget: 50
+    task_step_budget: 150
     initial_conditions:
-        robot_x_min: -3.0
-        robot_x_max: 3.0
-        robot_y_min: -3.0
-        robot_y_max: 3.0
+        robot_x_min: -7.5
+        robot_x_max: 8.0
+        robot_y_min: -10.0
+        robot_y_max: 16.5
         robot_z: 0.0
+        robot_clearance: 1.0
+        min_spawn_distance: 5.0
+        randomize_target: false
         target_pose: ~
 
-num_episodes: 1
-runtime: 20
+# decoding parameters (OpenAI API defaults; override per-experiment)
+decoding:
+    temperature: 1.0
+    top_p: 1.0
+
+# R3: action-distribution readout (extra forward pass per step)
+action_readout:
+    enabled: true
+
+num_episodes: 10
+episode_seed: ~
+runtime: 1440
 sleep: 0
-debug: true
+debug: false
 save_logs: true
 sim_headless: true

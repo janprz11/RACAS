@@ -41,7 +41,6 @@ api_retry_delay: 60                               # seconds to wait between thos
 decoding:
     temperature: ~                                 # null = provider default (OpenAI: 1.0)
     top_p: ~                                       # null = provider default (OpenAI: 1.0)
-    seed: ~                                        # null = non-deterministic
 
 # R2: per-role decoding overrides (null = use global 'decoding')
 decoding_controller: ~
@@ -71,7 +70,6 @@ sim_delay:
     frames: 0                                          # frames for "fixed" mode
     scale: 1.0                                         # multiplier for "scaled_latency" mode
 sim_physics_dt: 0.016667                               # physics timestep in seconds (1/60 s)
-sim_physics_seed: ~                                    # null = non-deterministic; set for reproducibility
 
 # === task abstraction (R9) ===
 task:

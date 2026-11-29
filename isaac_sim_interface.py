@@ -1,7 +1,7 @@
 # -*- coding: ascii -*-
+
 # must be imported before any other omni imports;
 # simulation app must be initialized first
-
 from color_print import cprint, BLUE, GRAY
 import math
 import numpy as np
@@ -85,13 +85,6 @@ class IsaacSimInterface:
             # every frame (camera render products are unaffected)
             settings.set("/exts/omni.kit.renderer.core/present/enabled", False)
 
-        # R7: seed physics for reproducibility (GPU reductions may still
-        # introduce residual nondeterminism)
-        physics_seed = self.config.get("sim_physics_seed", None)
-        if physics_seed is not None:
-            settings.set("/physics/seed", int(physics_seed))
-            print(f"Physics seed set to {physics_seed}", flush=True)
-
         print("Async rendering enabled", flush=True)
 
         # import omni modules after SimulationApp is created
@@ -139,12 +132,7 @@ class IsaacSimInterface:
         print("Isaac Sim initialized successfully", flush=True)
 
     def _build_action_defs(self) -> dict[str, dict[str, Any]]:
-        """R10: build the action table from config.
-
-        When ``sim_action_steps_per_action`` is set, each action name maps to
-        its own step count (enables small/large magnitude variants).  Otherwise
-        the original four actions are used with default step counts.
-        """
+        # R10: build the action table from config
         per_action = self.config.get("sim_action_steps_per_action", None)
 
         if per_action is not None:
@@ -192,7 +180,7 @@ class IsaacSimInterface:
         }
 
     def get_action_names(self) -> list[str]:
-        """R10: return sorted list of valid action names."""
+        # R10: return sorted list of valid action names
         return sorted(self._action_defs)
 
     def _placeholder_image(self) -> Image.Image:
@@ -215,8 +203,7 @@ class IsaacSimInterface:
         return label
 
     def _wait_for_settle(self, settle_cfg: dict[str, Any]) -> None:
-        """M6: step the sim until linear and angular velocities are below
-        configured thresholds, or until max_frames is reached."""
+        # M6: step the sim until velocities are below thresholds or max_frames is reached
         from pxr import Usd, UsdGeom, UsdPhysics
 
         linear_thresh = settle_cfg.get("linear_threshold", 0.01)
@@ -446,7 +433,7 @@ class IsaacSimInterface:
         after_pose: dict[str, Any] | None,
         action_frames: int,
     ) -> dict[str, float] | None:
-        """R10: compute physical displacement and rotation from poses."""
+        # R10: compute physical displacement and rotation from poses
         if before_pose is None or after_pose is None:
             return None
         bp = before_pose["position"]
@@ -582,12 +569,7 @@ class IsaacSimInterface:
         return images
 
     def get_ground_truth(self) -> dict[str, Any]:
-        """R6: read robot, target and landmark poses from the simulation.
-
-        Returns a dict with keys: robot_pose, robot_velocity, target_pose,
-        landmark_poses, distance_to_target.  Values are plain Python dicts
-        suitable for JSON serialisation.
-        """
+        # R6: read robot, target and landmark poses from the simulation
         from pxr import Usd, UsdGeom, UsdPhysics
 
         gt: dict[str, Any] = {}
@@ -647,8 +629,8 @@ class IsaacSimInterface:
             gt["target_pose"] = None
 
         # landmark poses from the scene config
-        # If landmark_prims is configured, read their poses. Otherwise this
-        # stays empty and a mapping must be provided via config.
+        # if landmark_prims is configured, read their poses; otherwise this
+        # stays empty and a mapping must be provided via config
         landmark_names = self.config.get("sim_landmark_prims", {})
         gt["landmark_poses"] = {}
         for label, prim_path in landmark_names.items():
@@ -674,13 +656,7 @@ class IsaacSimInterface:
         robot_pose: dict[str, Any] | None = None,
         target_pose: dict[str, Any] | None = None,
     ) -> None:
-        """R8: teleport robot and/or target, zero velocities, reset counters.
-
-        Pose dicts use the same format as ``get_ground_truth()``::
-
-            {"position": {"x": ..., "y": ..., "z": ...},
-             "orientation_quat": {"w": ..., "x": ..., "y": ..., "z": ...}}
-        """
+        # R8: teleport robot and/or target, zero velocities, reset counters
         from pxr import Gf, UsdGeom, UsdPhysics
 
         if robot_pose is not None and self.robot_body_path:
@@ -759,7 +735,7 @@ class IsaacSimInterface:
         return distance
 
     def _reset_frame_counter(self) -> None:
-        """R7: reset per-step frame counter."""
+        # R7: reset per-step frame counter
         self._frame_counter = {
             "action": 0,
             "camera_flush": 0,
@@ -768,22 +744,11 @@ class IsaacSimInterface:
         }
 
     def get_frame_counts(self) -> dict[str, int]:
-        """R7: return a copy of the current frame counter."""
+        # R7: return a copy of the current frame counter
         return dict(self._frame_counter)
 
     def _apply_inference_delay(self) -> None:
-        """R7: advance simulation to model inference latency.
-
-        Frame sequence per step (R7 documentation):
-          1. **action** -- frames from ``_run_action()`` executing the command
-          2. **camera_flush** -- frames to flush the render pipeline
-          3. **settle** -- frames from ``_wait_for_settle()`` (velocity check)
-          4. **delay** -- frames from this method (inference delay)
-
-        Moving targets that are teleport-based (R9 ``MovingTargetFollowing``)
-        do NOT move during delay frames; their position is only updated at
-        the start of each control step.  Physics-driven targets do evolve.
-        """
+        # R7: advance simulation to model inference latency
         delay_cfg = self.config.get("sim_delay", {}) or {}
         mode = delay_cfg.get("mode", "zero")
         if mode == "zero":
@@ -807,7 +772,7 @@ class IsaacSimInterface:
                 self.step(category="delay")
 
     def step(self, category: str = "action") -> None:
-        """Advance simulation one frame.  R7: track frames per category."""
+        # advance simulation one frame; R7: track frames per category
         if self.world is not None:
             self.world.step(render=True)
             self._frame_counter[category] = (

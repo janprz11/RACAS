@@ -16,9 +16,28 @@ from backbone import (
 from cache import ComponentFreezer, ContentCache
 from color_print import cprint, CYAN, GRAY, MAGENTA, YELLOW
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 import hashlib
+import json
+from landmark_memory import LandmarkMemory, parse_delta_json
+import logging
+import os
+from parse_robot_description import parse_sdf, format_for_llm
+import re
+import time
+from typing import Any
+
+# lazy import: PIL requires pillow, which may not be installed on all dev
+# machines; only needed when actually processing images at runtime
+try:
+    from PIL import Image, ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    Image = None  # type: ignore[assignment,misc]
+    ImageFile = None  # type: ignore[assignment,misc]
+
 # lazy import: image_upscale requires numpy, which is not available on all
-# machines.  Only needed when upscale_images=True (Alhakami limb config).
+# machines; only needed when upscale_images=True (Alhakami limb config)
 _image_upscale = None
 
 
@@ -28,24 +47,6 @@ def _ensure_image_upscale():
         import image_upscale as _mod
         _image_upscale = _mod
     return _image_upscale
-import dataclasses
-import json
-from landmark_memory import LandmarkMemory, parse_delta_json
-import logging
-import os
-import time
-from parse_robot_description import parse_sdf, format_for_llm
-import re
-from typing import Any
-
-# lazy import: PIL requires pillow, which may not be installed on all dev
-# machines.  Only needed when actually processing images at runtime.
-try:
-    from PIL import Image, ImageFile
-    ImageFile.LOAD_TRUNCATED_IMAGES = True
-except ImportError:
-    Image = None  # type: ignore[assignment,misc]
-    ImageFile = None  # type: ignore[assignment,misc]
 
 
 logger = logging.getLogger(__name__)
@@ -233,24 +234,39 @@ class Mindstorm:
         self._r3_label_permutation = r3_cfg.get("label_permutation", False)
         self._r3_label_permutation_seed = r3_cfg.get("label_permutation_seed")
         self._r3_token_map: dict[str, int | None] | None = None
+        self._r3_action_token_seqs: dict[str, list[int]] | None = None
 
         if self._r3_enabled:
-            if isinstance(self.pipeline, AbstractQwenVLM):
-                from action_readout import check_single_token_actions
-                # Build a representative prefill context for the token check.
-                # The exact byte sequence before the action name matters for
-                # tokenisation boundaries.
-                prefill_ctx = "<think>\nreasoning\n</think>\n<result>"
-                self._r3_token_map = check_single_token_actions(
-                    self.pipeline._processor,
-                    sorted(self._get_valid_actions()),
-                    prefill_ctx,
+            _has_logits = (
+                isinstance(self.pipeline, AbstractQwenVLM)
+                or hasattr(self.pipeline, "_forward_logits")
+            )
+            _has_chat_logprobs = hasattr(self.pipeline, "_readout_generate")
+            _has_processor = hasattr(self.pipeline, "_processor")
+
+            if (_has_logits or _has_chat_logprobs) and _has_processor:
+                from action_readout import (
+                    check_single_token_actions,
+                    tokenize_actions,
                 )
+                prefill_ctx = "<think>\nreasoning\n</think>\n<result>"
+                action_names = sorted(self._get_valid_actions())
+                self._r3_token_map = check_single_token_actions(
+                    self.pipeline._processor, action_names, prefill_ctx,
+                )
+                self._r3_action_token_seqs = tokenize_actions(
+                    self.pipeline._processor, action_names, prefill_ctx,
+                )
+                # enable logprobs on API backends so the controller call
+                # captures per-token data for single-mode readout
+                if _has_chat_logprobs:
+                    self.pipeline._r3_logprobs_enabled = True
                 logger.info("R3: readout enabled (mode=%s)", self._r3_mode)
             else:
                 logger.warning(
-                    "R3: action readout requires a local VLM backend "
-                    "(got %s); disabling", type(self.pipeline).__name__,
+                    "R3: action readout requires a VLM backend with logit "
+                    "or logprobs access (got %s); disabling",
+                    type(self.pipeline).__name__,
                 )
                 self._r3_enabled = False
 
@@ -324,11 +340,7 @@ class Mindstorm:
 
     @staticmethod
     def _make_pipeline(model_name: str, config: dict[str, Any]) -> Any:
-        """R2: instantiate a model pipeline by name.
-
-        Supports named models from the registry (ChatGPT56Sol, Llama11B,
-        Qwen27B, ...) and the mock backends (MockLLM, MockVLM).
-        """
+        # R2: instantiate a model pipeline by name
         available_models: dict[str, type] = {
             "ChatGPT": ChatGPT41,
             "ChatGPT55": ChatGPT55,
@@ -512,11 +524,11 @@ class Mindstorm:
         action_distribution_result = None
         if self._r3_enabled and self._r3_token_map is not None:
             from action_readout import readout as _readout
-            # Payload for the readout = everything up to the assistant
+            # payload for the readout; everything up to the assistant
             # response (the last history entry is the assistant message
-            # that pipeline.__call__ just appended).
+            # that pipeline.__call__ just appended)
             readout_payload = list(self.pipeline.history[:-1])
-            # Optional label permutation
+            # optional label permutation
             label_perm = None
             if self._r3_label_permutation:
                 import random as _rng
@@ -533,6 +545,10 @@ class Mindstorm:
                 n_samples=self._r3_n_samples,
                 existing_reasoning=thinking_content,
                 label_permutation=label_perm,
+                action_token_seqs=self._r3_action_token_seqs,
+                controller_logprobs=getattr(
+                    self.pipeline, "_last_logprobs_data", None,
+                ),
             )
             logger.info(
                 "R3: distribution = %s", action_distribution_result.mean_probabilities,
@@ -590,6 +606,8 @@ class Mindstorm:
                 dataclasses.asdict(action_distribution_result)
                 if action_distribution_result else None
             ),
+            # R5: token usage from the controller backend
+            "token_usage": getattr(self.pipeline, "_last_usage", None),
         }
 
         return response
@@ -601,14 +619,7 @@ class Mindstorm:
         return ""
 
     def _parse_action(self, full_response: str) -> tuple[str, str]:
-        """M7: extract and validate the action from the controller response.
-
-        Returns (action, parse_status) where parse_status is one of:
-          "ok"             --valid action found in <result> tags
-          "reask_N"        --succeeded after N re-asks
-          "legacy_fallback"-- fell back to last-token parsing (parse_mode=legacy)
-          "parse_failure"  --no valid action found after all attempts
-        """
+        # M7: extract and validate the action from the controller response
         parse_mode = self.config.get("parse_mode", "strict")
         max_reasks = self.config.get("parse_max_reasks", 1)
 
@@ -670,7 +681,7 @@ class Mindstorm:
         return response, "legacy_fallback"
 
     def _get_valid_actions(self) -> set[str]:
-        """Load valid action names from the tools definition file."""
+        # load valid action names from the tools definition file
         if not hasattr(self, "_valid_actions"):
             try:
                 tools = json.loads(self.tools_definition)
@@ -707,8 +718,7 @@ class Mindstorm:
         return pipeline(formatted_prompt, max_new_tokens=2048)
 
     def _render_full_history(self) -> str:
-        """R16: render full interaction history (monitors + actions) for
-        use as environment context instead of the landmark registry."""
+        # R16: render full interaction history for use as environment context
         if not self._interaction_log:
             return "No interactions recorded yet."
         lines = []
@@ -847,7 +857,7 @@ class Mindstorm:
         previous_reasoning: str | None = None,
         step: int = 0,
     ) -> None:
-        """R8: inject a complete agent state for a new episode or replay."""
+        # R8: inject a complete agent state for a new episode or replay
         import copy
 
         # flush any pending memory updates from the previous episode

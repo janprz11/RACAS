@@ -19,6 +19,10 @@ The system has been validated across structurally diverse platforms:
 
 **Local (HuggingFace Transformers):** Llama 3.2 1B/3B/11B, Llama 3.2 11B FP8, Qwen 3.6 27B.
 
+**Local (TensorRT Edge-LLM):** TensorRTQwen27B -- Qwen 3.6 27B with NVFP4 quantisation and MTP speculative decoding via an OpenAI-compatible HTTP server.
+
+**Local (ollama):** OllamaQwen27B -- Qwen 3.6 27B via a local ollama instance.
+
 **Mock (testing):** MockLLM, MockVLM -- scripted responses for deterministic integration tests.
 
 All backends support configurable decoding parameters (temperature, top_p, seed).
@@ -102,6 +106,18 @@ Every step records ground truth, agent inputs (full rendered prompts), agent out
 ├── perturbations.py             # perturbation injection framework
 ├── cache.py                     # content cache, freezer, counterfactual runner
 ├── step_log.py                  # structured step-level logging
+├── action_readout.py            # R3 action-distribution readout
+├── config_utils.py              # configuration loading and merging
+├── validation.py                # config and state validation
+├── data_loader.py               # log data loading and analysis
+├── noise_floor.py               # noise-floor measurement mode
+├── policy_probe.py              # policy probing mode
+├── batch_runner.py              # batched episode runner
+├── benchmark_throughput.py      # throughput benchmarking
+├── sanity_summary.py            # post-run sanity checks
+├── plot_spawn_map.py            # spawn position visualisation
+├── plot_trajectory.py           # trajectory plotting
+├── dump_scene_prims.py          # scene prim extraction
 ├── Alhakami_limb.py             # Alhakami limb hardware interface
 ├── blackjack_interface.py       # Blackjack environment interface
 ├── blackjack_wrapper.py         # Gymnasium wrapper for Blackjack
@@ -141,6 +157,8 @@ Required environment variables:
 Platform-specific dependencies not included in `requirements.txt`:
 - **Dingo ROS 2**: requires a ROS 2 installation with `rclpy`, `geometry_msgs`, and `sensor_msgs`
 - **Isaac Sim**: requires `pip install isaacsim`
+- **TensorRT Edge-LLM**: requires `pip install 'tensorrt-edgellm[server]'`
+- **ollama**: requires a running [ollama](https://ollama.com/) instance with the model pulled
 - **BlueROV2**: requires `ffmpeg` as a system package (camera stream decoding)
 
 `usd-core` (included in `requirements.txt`) is used for offline batched-scene generation and its tests.
@@ -172,7 +190,7 @@ python run.py --config-name Dingo_simulation max_instructions=10 persistent_memo
 
 The key options in `configs/base.yaml` (overridable per robot config or on the command line):
 
-- `model` -- LLM/VLM backbone: `ChatGPT` (gpt-4.1), `ChatGPT55` (gpt-5.5), `ChatGPT56Sol` (gpt-5.6-sol, default), `Llama11B`, `Llama11B_FP8`, `Qwen27B`, `MockLLM`, `MockVLM`
+- `model` -- LLM/VLM backbone: `ChatGPT` (gpt-4.1), `ChatGPT55` (gpt-5.5), `ChatGPT56Sol` (gpt-5.6-sol, default), `Llama11B`, `Llama11B_FP8`, `Qwen27B`, `TensorRTQwen27B`, `OllamaQwen27B`, `MockLLM`, `MockVLM`
 - `save_logs` -- per-run JSONL log, step images, action history, and outcome CSV (default `True`)
 - `debug` -- per-step debug image saves and prints (default `True`)
 - `use_memory` -- ablation switch; `False` keeps no environment memory at all (default `True`)
@@ -185,6 +203,7 @@ The key options in `configs/base.yaml` (overridable per robot config or on the c
 - `batch.enabled`, `batch.k` -- enable batched lockstep episodes with K robots
 - `perturbations.enabled` -- enable the perturbation injection framework
 - `mode` -- run mode: `episode` (default), `mindstorm_random`, `probe`, `noise_floor`
+- `action_readout.enabled` -- compute per-step action probability distributions (default `False`)
 - `result_dir` -- results directory for a case (default `results/<interface>`)
 
 ## Run Outputs

@@ -1,27 +1,20 @@
 # -*- coding: ascii -*-
-"""R9: Task abstractions for the closed-loop dynamics study.
 
-A task defines: initial-condition sampling, goal set and success test,
-termination and step budget, and a function computing task-relative
-coordinates from ground truth (logged every step).
-
-Implemented:
-    VisualApproach          -- approach a visible target (P0)
-    StationKeeping          -- hold a set-point (P0)
-    MovingTargetFollowing   -- follow a moving target (P1)
-    PathFollowing           -- follow a geometric path on the floor (P1)
-"""
+# R9: task abstractions for the closed-loop dynamics study
 
 from __future__ import annotations
 
 import abc
+import logging
 import math
 import random
 from typing import Any
 
+log = logging.getLogger(__name__)
+
 
 class Task(abc.ABC):
-    """Abstract task: initial conditions, goal test, termination, coords."""
+    # abstract task: initial conditions, goal test, termination, coords
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
@@ -35,7 +28,7 @@ class Task(abc.ABC):
     def sample_initial_conditions(
         self, rng: random.Random | None = None
     ) -> dict[str, Any]:
-        """Return ``robot_pose`` and ``target_pose`` dicts for reset."""
+        # return robot_pose and target_pose dicts for reset
         ...
 
     @abc.abstractmethod
@@ -46,19 +39,18 @@ class Task(abc.ABC):
     def is_terminated(
         self, ground_truth: dict[str, Any]
     ) -> tuple[bool, str]:
-        """Return ``(done, reason)``.  Reason is one of
-        ``"goal"``, ``"budget"``, etc."""
+        # return (done, reason)
         ...
 
     @abc.abstractmethod
     def task_coordinates(
         self, ground_truth: dict[str, Any]
     ) -> dict[str, float]:
-        """Task-relative coordinates from ground truth."""
+        # task-relative coordinates from ground truth
         ...
 
     def step(self, ground_truth: dict[str, Any]) -> dict[str, Any]:
-        """Called after each action.  Returns task info dict."""
+        # called after each action; returns task info dict
         self._step += 1
         coords = self.task_coordinates(ground_truth)
         success = self.is_success(ground_truth)
@@ -72,14 +64,14 @@ class Task(abc.ABC):
         }
 
     def reset(self) -> None:
-        """Reset per-episode state for a new episode."""
+        # reset per-episode state for a new episode
         self._step = 0
 
 
 # -- helpers -----------------------------------------------------------------
 
 def _yaw_from_quat(q: dict[str, float]) -> float:
-    """Extract yaw (z-up convention) from a quaternion dict."""
+    # extract yaw (z-up convention) from a quaternion dict
     siny = 2.0 * (q["w"] * q["z"] + q["x"] * q["y"])
     cosy = 1.0 - 2.0 * (q["y"] * q["y"] + q["z"] * q["z"])
     return math.atan2(siny, cosy)
@@ -89,11 +81,7 @@ def _planar_range_bearing(
     robot_pose: dict[str, Any],
     target_pose: dict[str, Any],
 ) -> tuple[float, float]:
-    """Compute planar range (m) and bearing (deg) from poses.
-
-    Bearing is the angle from the robot's heading to the target,
-    normalised to [-180, 180].  Positive = target is to the left.
-    """
+    # compute planar range (m) and bearing (deg) from poses
     rp = robot_pose["position"]
     tp = target_pose["position"]
     dx = tp["x"] - rp["x"]
@@ -108,13 +96,24 @@ def _planar_range_bearing(
     return rho, math.degrees(beta)
 
 
+def _collides_with_zones(
+    x: float, y: float,
+    zones: list[dict[str, float]],
+    clearance: float,
+) -> bool:
+    # return True if (x, y) falls inside any axis-aligned exclusion zone
+    for z in zones:
+        half_w = z["size_x"] / 2.0 + clearance
+        half_h = z["size_y"] / 2.0 + clearance
+        if abs(x - z["x"]) < half_w and abs(y - z["y"]) < half_h:
+            return True
+    return False
+
+
 # -- concrete tasks ----------------------------------------------------------
 
 class VisualApproach(Task):
-    """R9: approach a visible target to within planar distance *d*.
-
-    Coordinates: range rho (m), bearing beta (deg).
-    """
+    # R9: approach a visible target to within planar distance d
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
@@ -133,7 +132,9 @@ class VisualApproach(Task):
         )
 
     def sample_initial_conditions(
-        self, rng: random.Random | None = None
+        self,
+        rng: random.Random | None = None,
+        exclusion_zones: list[dict[str, float]] | None = None,
     ) -> dict[str, Any]:
         if rng is None:
             rng = random.Random()
@@ -142,13 +143,26 @@ class VisualApproach(Task):
         y_min = float(self.ic.get("robot_y_min", -5.0))
         y_max = float(self.ic.get("robot_y_max", 5.0))
         z = float(self.ic.get("robot_z", 0.0))
+        clearance = float(self.ic.get("robot_clearance", 0.5))
+
+        max_retries = 1000
+        zones = exclusion_zones or []
+
+        for attempt in range(max_retries):
+            x = rng.uniform(x_min, x_max)
+            y = rng.uniform(y_min, y_max)
+            if not _collides_with_zones(x, y, zones, clearance):
+                break
+        else:
+            log.warning(
+                "sample_initial_conditions: hit %d retries, using last sample "
+                "(%.2f, %.2f) which may overlap an obstacle",
+                max_retries, x, y,
+            )
+
         yaw = rng.uniform(0, 2 * math.pi)
         robot_pose = {
-            "position": {
-                "x": rng.uniform(x_min, x_max),
-                "y": rng.uniform(y_min, y_max),
-                "z": z,
-            },
+            "position": {"x": x, "y": y, "z": z},
             "orientation_quat": {
                 "w": math.cos(yaw / 2),
                 "x": 0.0,
@@ -156,14 +170,33 @@ class VisualApproach(Task):
                 "z": math.sin(yaw / 2),
             },
         }
+
         target_pose = self.ic.get("target_pose", None)
-        if target_pose is None:
+        randomize_target = self.ic.get("randomize_target", False)
+        if randomize_target and target_pose is None:
+            target_z = float(self.ic.get("target_z", 0.0))
+            for _t_attempt in range(max_retries):
+                tx = rng.uniform(x_min, x_max)
+                ty = rng.uniform(y_min, y_max)
+                if not _collides_with_zones(tx, ty, zones, clearance):
+                    break
+            else:
+                log.warning(
+                    "sample_initial_conditions: hit %d retries for target, "
+                    "using last sample (%.2f, %.2f)",
+                    max_retries, tx, ty,
+                )
+            target_yaw = rng.uniform(0, 2 * math.pi)
             target_pose = {
-                "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "position": {"x": tx, "y": ty, "z": target_z},
                 "orientation_quat": {
-                    "w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0
+                    "w": math.cos(target_yaw / 2),
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": math.sin(target_yaw / 2),
                 },
             }
+
         return {"robot_pose": robot_pose, "target_pose": target_pose}
 
     def is_success(self, gt: dict[str, Any]) -> bool:
@@ -200,7 +233,7 @@ class VisualApproach(Task):
 
 
 class StationKeeping(Task):
-    """R9: hold a set-point; measure deviation."""
+    # R9: hold a set-point; measure deviation
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
@@ -254,16 +287,16 @@ class StationKeeping(Task):
 # -- target trajectories (R9 P1) --------------------------------------------
 
 class TargetTrajectory(abc.ABC):
-    """Abstract trajectory for a moving target (step-indexed)."""
+    # abstract trajectory for a moving target (step-indexed)
 
     @abc.abstractmethod
     def position_at(self, t: int) -> dict[str, float]:
-        """Return ``{"x": ..., "y": ..., "z": ...}`` at step *t*."""
+        # return {"x": ..., "y": ..., "z": ...} at step t
         ...
 
 
 class StraightTrajectory(TargetTrajectory):
-    """Constant-velocity straight-line motion."""
+    # constant-velocity straight-line motion
 
     def __init__(
         self,
@@ -282,7 +315,7 @@ class StraightTrajectory(TargetTrajectory):
 
 
 class CircularTrajectory(TargetTrajectory):
-    """Circular motion around a centre point."""
+    # circular motion around a centre point
 
     def __init__(
         self,
@@ -304,7 +337,7 @@ class CircularTrajectory(TargetTrajectory):
 
 
 class SinusoidalTrajectory(TargetTrajectory):
-    """Sinusoidal lateral motion along a heading direction."""
+    # sinusoidal lateral motion along a heading direction
 
     def __init__(
         self,
@@ -335,7 +368,7 @@ class SinusoidalTrajectory(TargetTrajectory):
 
 
 class RandomWalkTrajectory(TargetTrajectory):
-    """Random walk: uniform random displacement each step."""
+    # random walk: uniform random displacement each step
 
     def __init__(
         self,
@@ -373,7 +406,7 @@ def _make_trajectory(
     path_type: str,
     path_params: dict[str, Any],
 ) -> TargetTrajectory:
-    """Build a trajectory from config."""
+    # build a trajectory from config
     cls = _TRAJECTORY_REGISTRY.get(path_type)
     if cls is None:
         raise ValueError(
@@ -386,12 +419,7 @@ def _make_trajectory(
 # -- moving-target following (R9 P1) ----------------------------------------
 
 class MovingTargetFollowing(Task):
-    """R9: follow a moving target along a trajectory.
-
-    The target is teleported each step via ``target_pose_update`` in the
-    dict returned by :meth:`step`.  Coordinates: tracking error (m),
-    bearing (deg), target velocity (m/s approx).
-    """
+    # R9: follow a moving target along a trajectory
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
@@ -482,7 +510,7 @@ class MovingTargetFollowing(Task):
         }
 
     def step(self, ground_truth: dict[str, Any]) -> dict[str, Any]:
-        """Advance target along trajectory and return task info."""
+        # advance target along trajectory and return task info
         self._step += 1
         # compute new target position
         new_pos = self.trajectory.position_at(self._step)
@@ -525,14 +553,7 @@ def _point_to_segment_projection(
     ax: float, ay: float,
     bx: float, by: float,
 ) -> tuple[float, float, float]:
-    """Project point P onto segment AB.
-
-    Returns ``(cross_track, along_track_fraction, closest_x, closest_y)``
-    where along_track_fraction is in [0, 1] along segment AB.
-
-    Actually returns ``(cross_track, along_fraction, _)`` -- we return
-    a 3-tuple: (distance, fraction along segment, _).
-    """
+    # project point P onto segment AB; returns (distance, fraction, _)
     abx = bx - ax
     aby = by - ay
     seg_len_sq = abx * abx + aby * aby
@@ -551,11 +572,7 @@ def _point_to_segment_projection(
 
 
 class PathFollowing(Task):
-    """R9: follow a geometric path defined by waypoints.
-
-    Coordinates: cross-track error (m), heading error (deg),
-    along-track fraction (0 to 1 over the full path).
-    """
+    # R9: follow a geometric path defined by waypoints
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
@@ -678,7 +695,7 @@ _TASK_REGISTRY: dict[str, type[Task]] = {
 
 
 def make_task(config: dict[str, Any]) -> Task | None:
-    """Create a Task from config, or ``None`` if no task is configured."""
+    # create a task from config, or None if no task is configured
     task_cfg = config.get("task", {}) or {}
     task_type = task_cfg.get("type", None)
     if task_type is None:

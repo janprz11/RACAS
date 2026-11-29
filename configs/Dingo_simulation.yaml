@@ -37,8 +37,23 @@ sim_proximity_threshold: 1                        # distance in meters to trigge
 # R6: ground-truth landmark mapping -- maps human labels to USD prim paths.
 # Used by get_ground_truth() to log landmark poses each step.
 # Fill in from the scene file; empty by default.
-sim_landmark_prims: {}
-#   fire_extinguisher: "/World/SM_FireExtinguisher_02"
+sim_landmark_prims:
+    cardbox_695: "/World/SM_CardBoxB_01_695"
+    cardbox_630: "/World/SM_CardBoxB_01_630"
+    palette: "/World/SM_PaletteA_02"
+    wet_floor_sign: "/World/S_WetFloorSign"
+    traffic_cone: "/World/S_TrafficCone"
+    traffic_cone_2: "/World/S_TrafficCone_01"
+
+sim_action_steps_per_action:
+    move_forward_small: 30
+    move_forward_large: 120
+    move_backward_small: 30
+    move_backward_large: 120
+    rotate_left_small: 30
+    rotate_left_large: 60
+    rotate_right_small: 30
+    rotate_right_large: 60
 
 max_instructions: 100
 robot_file: "dingo_description"
@@ -48,4 +63,4 @@ controller_system_prompt_file:
     "prompts/prompts_dingo_simulation/controller_system_prompt.txt"
 default_query_file:
     "prompts/prompts_dingo_simulation/default_query.txt"
-tools_definition_file: "prompts/prompts_dingo_simulation/tools.json"
+tools_definition_file: "prompts/prompts_dingo_simulation/tools_magnitude.json"

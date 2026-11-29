@@ -1,4 +1,5 @@
 # -*- coding: ascii -*-
+
 from __future__ import annotations
 
 import abc
@@ -12,8 +13,8 @@ import threading
 from typing import Any
 import weakref
 
-# Heavy dependencies are imported lazily so that lightweight backends
-# (MockLLM, MockVLM) can be used without GPU libraries installed.
+# heavy dependencies imported lazily; lightweight backends (MockLLM,
+# MockVLM) work without GPU libraries installed
 openai = None  # type: Any  # loaded by _ensure_openai()
 torch = None  # type: Any   # loaded by _ensure_torch()
 transformers = None  # type: Any  # loaded by _ensure_transformers()
@@ -95,8 +96,8 @@ def _register_shared_object(obj: Any) -> tuple[int, threading.Lock]:
 
 
 def _unregister_shared_object(key: int) -> bool:
-    # decrement the refcount; True when the last reference is gone.
-    # defensive: may run at interpreter shutdown with globals torn down
+    # decrement the refcount; True when the last reference is gone;
+    # defensive -- may run at interpreter shutdown with globals torn down
     try:
         _reference_counter[key] -= 1
         if _reference_counter[key] > 0:
@@ -121,11 +122,7 @@ class AbstractLargeModel(abc.ABC):
         pass
 
     def set_decoding_params(self, params: dict[str, Any] | None) -> None:
-        """M5: store explicit decoding parameters (temperature, top_p, seed).
-
-        Called after construction by the code that owns the config.  A
-        value of None for any key means "use the provider/library default".
-        """
+        # M5: store explicit decoding parameters (temperature, top_p, seed)
         self._decoding_params = dict(params) if params else dict()
 
     @property
@@ -376,11 +373,7 @@ class AbstractLocalVLM(AbstractVLM):
         payload: list[dict[str, Any]],
         continuation: str,
     ) -> Any:
-        """Run a forward pass and return logits at the last token position.
-
-        Subclasses that support logit extraction (R3) should override this.
-        The default raises ``NotImplementedError``.
-        """
+        # R3: forward pass returning logits at the last token position
         raise NotImplementedError(
             f"{type(self).__name__} does not support logit extraction"
         )
@@ -392,14 +385,7 @@ class AbstractLocalVLM(AbstractVLM):
         layers: list[int],
         dtype: str = "float16",
     ) -> dict[str, Any]:
-        """R4: Run a forward pass and capture hidden states at specified layers.
-
-        Subclasses that support hidden-state capture should override this.
-        The default raises ``NotImplementedError``.
-
-        Returns a dict with keys: ``layers``, ``dtype``, ``model_revision``,
-        ``activations`` (dict mapping layer index to numpy array).
-        """
+        # R4: forward pass capturing hidden states at specified layers
         raise NotImplementedError(
             f"{type(self).__name__} does not support hidden-state capture"
         )
@@ -411,12 +397,7 @@ class AbstractLocalVLM(AbstractVLM):
         prefill: bool = False,
         return_token_counts: bool = False,
     ) -> list:
-        """Process multiple payloads sequentially.
-
-        R11a batch API.  The default implementation loops over payloads
-        one at a time.  A future vLLM/SGLang backend can override this
-        with true parallel processing.
-        """
+        # R11a: sequential batch API; loops over payloads one at a time
         results = []
         for payload in payloads:
             with self._lock:
@@ -894,12 +875,7 @@ class Llama11B_FP8(AbstractLlamaVLM):
 
 
 class AbstractQwenVLM(AbstractLocalVLM):
-    """Local Qwen3.6 VLM loaded via HuggingFace Transformers.
-
-    Uses ``AutoModelForMultimodalLM`` + ``AutoProcessor``.  Native thinking
-    mode is disabled so the model follows RACAS's own ``<think>``/``<result>``
-    prompt instructions.
-    """
+    # local Qwen3.6 VLM via HuggingFace; native thinking disabled
 
     def _make_model(self) -> Any:
         return transformers.AutoModelForMultimodalLM.from_pretrained(
@@ -914,9 +890,8 @@ class AbstractQwenVLM(AbstractLocalVLM):
             self.MODEL_ID, token=HF_TOKEN,
         )
 
-    # Prefill string injected as the start of every assistant turn so the
-    # model is forced to begin with structured reasoning.  The unfinished
-    # sentence makes it hard for the model to immediately close the tag.
+    # prefill string injected at the start of every assistant turn; the
+    # unfinished sentence prevents the model from closing the tag early
     _ASSISTANT_PREFILL = "<think>\nAnalysing the situation step by step:\n"
 
     def _send_payload(
@@ -927,8 +902,8 @@ class AbstractQwenVLM(AbstractLocalVLM):
         return_token_counts: bool = False,
     ) -> str | tuple[str, int, int]:
         if prefill:
-            # Append a partial assistant message so the model is forced to
-            # begin with structured reasoning inside <think> tags.
+            # append a partial assistant message to force structured
+            # reasoning inside <think> tags
             effective = list(payload) + [
                 {"role": "assistant", "content": self._ASSISTANT_PREFILL},
             ]
@@ -978,24 +953,12 @@ class AbstractQwenVLM(AbstractLocalVLM):
         payload: list[dict[str, Any]],
         continuation: str,
     ) -> Any:
-        """Run a forward pass and return logits at the last token position.
-
-        Args:
-            payload: Chat messages (same format as ``_send_payload``).
-            continuation: Text appended as an unfinished assistant message
-                (e.g. the reasoning plus ``</think>\\n<result>``).  The logits
-                at the final token of this continuation are returned.
-
-        Returns:
-            1-D float32 tensor of shape ``(vocab_size,)`` on CPU.
-        """
+        # R3: forward pass returning logits at the last continuation token
         _ensure_torch()
 
-        # Build the base prompt up to the assistant turn using the chat
-        # template, then tokenise the continuation separately and
-        # concatenate.  This avoids issues where enable_thinking=False
-        # causes the template to modify <think>/<result> tags inside the
-        # continuation, breaking continue_final_message matching.
+        # build the base prompt via the chat template then tokenise the
+        # continuation separately; avoids enable_thinking=False modifying
+        # <think>/<result> tags inside the continuation
         base_inputs = self._processor.apply_chat_template(
             list(payload),
             tokenize=True,
@@ -1006,12 +969,12 @@ class AbstractQwenVLM(AbstractLocalVLM):
         )
         base_ids = base_inputs["input_ids"][0]  # 1-D tensor
 
-        # Tokenise the continuation as raw text (no special tokens)
+        # tokenise the continuation as raw text (no special tokens)
         cont_ids = self._processor.tokenizer.encode(
             continuation, add_special_tokens=False, return_tensors="pt",
         )[0]  # 1-D tensor
 
-        # Concatenate and build inputs
+        # concatenate and build inputs
         input_ids = torch.cat([base_ids, cont_ids]).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids)
         inputs = {
@@ -1033,25 +996,11 @@ class AbstractQwenVLM(AbstractLocalVLM):
         layers: list[int],
         dtype: str = "float16",
     ) -> dict[str, Any]:
-        """R4: Capture residual-stream activations at the decision token.
-
-        Uses PyTorch forward hooks on the requested transformer layers
-        to capture the hidden state at the last token position.  Hooks
-        are registered before the forward pass and removed immediately
-        after.
-
-        Returns:
-            {
-                "layers": [0, 12, 24],
-                "dtype": "float16",
-                "model_revision": "...",
-                "activations": {0: np.ndarray, 12: np.ndarray, ...},
-            }
-        """
+        # R4: capture residual-stream activations at the decision token
         _ensure_torch()
         import numpy as np
 
-        # Build inputs (same as _forward_logits)
+        # build inputs (same as _forward_logits)
         base_inputs = self._processor.apply_chat_template(
             list(payload),
             tokenize=True,
@@ -1072,11 +1021,11 @@ class AbstractQwenVLM(AbstractLocalVLM):
         }
         inputs = {k: v.to(self._model.device) for k, v in inputs.items()}
 
-        # Register hooks on the requested layers
+        # register hooks on the requested layers
         captured: dict[int, Any] = {}
         handles = []
 
-        # Get the transformer layers (model-specific path)
+        # get the transformer layers (model-specific path)
         model_layers = None
         if hasattr(self._model, "model") and hasattr(self._model.model, "layers"):
             model_layers = self._model.model.layers
@@ -1119,7 +1068,7 @@ class AbstractQwenVLM(AbstractLocalVLM):
             for h in handles:
                 h.remove()
 
-        # Convert to numpy with requested dtype
+        # convert to numpy with the requested dtype
         np_dtype = np.float16 if dtype == "float16" else np.float32
         activations = {}
         for layer_idx, tensor in captured.items():
@@ -1146,14 +1095,7 @@ class Qwen27B(AbstractQwenVLM):
 
 
 class OllamaQwen27B(AbstractRemoteVLM):
-    """Qwen 3.6-27B served by a local ollama instance (q8_0 quantisation).
-
-    Requires ``ollama pull qwen3.6:27b-q8_0`` and a running ollama server
-    (``ollama serve`` or the systemd service).  Uses the native ollama
-    ``/api/chat`` endpoint with ``think: false`` to disable the model's
-    internal reasoning tokens (which otherwise inflate generation time by
-    10-100x).
-    """
+    # Qwen 3.6-27B via local ollama (q8_0); thinking disabled
 
     OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 
@@ -1169,13 +1111,13 @@ class OllamaQwen27B(AbstractRemoteVLM):
         prefill: bool = False,
         **kwargs: Any,
     ) -> str:
-        # prefill is accepted for call-site compatibility with local VLM
-        # backends but ignored -- ollama thinking is controlled via the
-        # ``think`` field in the request body.
+        # prefill accepted for call-site compatibility with local VLM
+        # backends but ignored; ollama thinking controlled via the
+        # ``think`` field in the request body
         return super().__call__(prompt, image=image, max_new_tokens=max_new_tokens)
 
     def _make_client(self) -> str:
-        """Return the base URL (no external client library needed)."""
+        # return the base URL; no external client library needed
         return self.OLLAMA_URL
 
     def _send_payload(
@@ -1256,41 +1198,27 @@ class OllamaQwen27B(AbstractRemoteVLM):
 
 
 class TensorRTQwen27B(AbstractRemoteVLM):
-    """Qwen 3.6-27B served by TensorRT Edge-LLM's OpenAI-compatible server.
-
-    The server is started automatically on first use if it is not already
-    running.  It stays alive for the lifetime of the process and is
-    terminated on exit via ``atexit``.
-
-    Uses NVFP4 quantisation.  Qwen 3.6 produces ``<think>`` reasoning by
-    default; these blocks are stripped from the conversation history (so
-    intermediate calls like monitor-query generation don't pollute context)
-    but returned to the caller so mindstorm can extract the reasoning.
-
-    The MODEL_ID is auto-detected from the running server via ``/v1/models``
-    so both the base and NVFP4 checkpoints work without code changes.
-
-    Environment variables:
-        ``TENSORRT_URL``   -- server address (default ``http://localhost:8000``)
-        ``TENSORRT_MODEL`` -- HF model id   (default ``nvidia/Qwen3.6-27B-NVFP4``)
-    """
+    # Qwen 3.6-27B via TensorRT Edge-LLM; NVFP4 quantisation
 
     TENSORRT_URL = os.environ.get("TENSORRT_URL", "http://localhost:8000")
     TENSORRT_MODEL = os.environ.get(
         "TENSORRT_MODEL", "nvidia/Qwen3.6-27B-NVFP4"
     )
-    # MTP speculative decoding: set to a positive integer to enable
-    # (e.g. "3" for 3 speculative tokens).  Previously ~30 tok/s vs
-    # ~10 tok/s without.  Set to "" or "0" to disable.
+    # MTP speculative decoding; set to a positive integer to enable
+    # (e.g. "3" for 3 speculative tokens); "" or "0" to disable
     TENSORRT_MTP_TOKENS = os.environ.get("TENSORRT_MTP_TOKENS", "3")
+    # engine limits; the default --max-input-len (4096) is too small once
+    # the system prompt includes action history and base64-encoded images
+    TENSORRT_MAX_INPUT_LEN = os.environ.get("TENSORRT_MAX_INPUT_LEN", "32768")
+    TENSORRT_MAX_KV_CACHE = os.environ.get("TENSORRT_MAX_KV_CACHE", "65536")
 
-    # Class-level server process -- shared across all instances / clones.
+    # class-level server process; shared across all instances / clones
     _server_proc: "subprocess.Popen[bytes] | None" = None
     _model_id: str | None = None
 
     @classmethod
     def _server_is_alive(cls) -> bool:
-        """Return True if the server is responding on its health endpoint."""
+        # check if the server is responding on its health endpoint
         import urllib.request
 
         try:
@@ -1303,7 +1231,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
 
     @classmethod
     def _start_server(cls) -> None:
-        """Spawn ``tensorrt-edgellm-serve`` and block until it is ready."""
+        # spawn tensorrt-edgellm-serve and block until it is ready
         import atexit
         import shutil
         import subprocess
@@ -1316,7 +1244,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
                 "Install with: pip install 'tensorrt-edgellm[server]'"
             )
 
-        # Parse port from URL
+        # parse port from URL
         from urllib.parse import urlparse
 
         port = str(urlparse(cls.TENSORRT_URL).port or 8000)
@@ -1327,7 +1255,12 @@ class TensorRTQwen27B(AbstractRemoteVLM):
             "--port", port,
             "--log-level", "info",
         ]
-        # MTP speculative decoding (~3x speedup on NVFP4)
+        # engine limits
+        cmd += [
+            "--max-input-len", cls.TENSORRT_MAX_INPUT_LEN,
+            "--max-kv-cache-capacity", cls.TENSORRT_MAX_KV_CACHE,
+        ]
+        # MTP speculative decoding; ~3x speedup on NVFP4
         mtp = cls.TENSORRT_MTP_TOKENS.strip()
         if mtp and mtp != "0":
             cmd += [
@@ -1340,12 +1273,12 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         )
         atexit.register(cls._stop_server)
 
-        # Wait for the server to become ready (engine build can be slow
-        # on first launch).
+        # wait for the server to become ready; engine build can be slow
+        # on first launch
         deadline = time.monotonic() + 600  # 10-minute timeout
         while time.monotonic() < deadline:
             if cls._server_proc.poll() is not None:
-                # Process exited -- read whatever output it produced.
+                # process exited; read whatever output it produced
                 out = cls._server_proc.stdout.read().decode(errors="replace")
                 raise RuntimeError(
                     f"TensorRT Edge-LLM server exited with code "
@@ -1363,7 +1296,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
 
     @classmethod
     def _stop_server(cls) -> None:
-        """Terminate the managed server process if we started it."""
+        # terminate the managed server process if we started it
         if cls._server_proc is not None and cls._server_proc.poll() is None:
             logging.info("Stopping TensorRT Edge-LLM server (pid %d).",
                          cls._server_proc.pid)
@@ -1389,7 +1322,42 @@ class TensorRTQwen27B(AbstractRemoteVLM):
                 self._model_id = self.TENSORRT_MODEL
         return self._model_id
 
-    # Regex to strip <think>...</think> blocks (Qwen 3.6 thinks by default).
+    # R3: lazy-loaded tokenizer / processor (no model weights)
+    @property
+    def _processor(self) -> Any:
+        if not hasattr(self, "_processor_cache"):
+            from transformers import AutoProcessor
+
+            self._processor_cache = AutoProcessor.from_pretrained(
+                self.TENSORRT_MODEL, trust_remote_code=True,
+            )
+        return self._processor_cache
+
+    # -- R3: action-distribution readout via /v1/chat/completions -----------
+
+    # when True, _send_payload requests logprobs from the server and
+    # stores them in _last_logprobs_data for the R3 readout to consume
+    _r3_logprobs_enabled: bool = False
+    _r3_top_logprobs: int = 20
+    _last_logprobs_data: dict[str, Any] | None = None
+
+    def _readout_generate(
+        self,
+        payload: list[dict[str, Any]],
+        max_new_tokens: int = 8192,
+    ) -> tuple[str, dict[str, Any] | None]:
+        # R3: generate a response with logprobs enabled for readout
+        saved = self._r3_logprobs_enabled
+        self._r3_logprobs_enabled = True
+        try:
+            response = self._send_payload(
+                payload, max_new_tokens=max_new_tokens,
+            )
+        finally:
+            self._r3_logprobs_enabled = saved
+        return response, self._last_logprobs_data
+
+    # regex to strip <think>...</think> blocks; Qwen 3.6 thinks by default
     _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
     def __call__(
@@ -1400,15 +1368,14 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         prefill: bool = False,
         **kwargs: Any,
     ) -> str:
-        # prefill is accepted for call-site compatibility with local VLM
-        # backends but ignored -- TensorRT Edge-LLM does not support
-        # assistant prefill via the OpenAI-compatible API.
-        # Cap max_new_tokens: the default engine KV cache is 8192 total
-        # (prompt + completion).  Requesting more than ~4096 completion
-        # tokens causes a 500 error when the prompt is non-trivial.
+        # prefill accepted for call-site compatibility with local VLM
+        # backends but ignored; TensorRT Edge-LLM does not support
+        # assistant prefill via the OpenAI-compatible API
+        # cap max_new_tokens; the engine KV cache is shared between prompt
+        # and completion so too many tokens causes a 500 error
         max_new_tokens = min(max_new_tokens, 4096)
 
-        # Build payload from history (same as AbstractRemoteVLM.__call__)
+        # build payload from history (same as AbstractRemoteVLM.__call__)
         if hasattr(self, "history"):
             payload = self.history
         else:
@@ -1420,16 +1387,10 @@ class TensorRTQwen27B(AbstractRemoteVLM):
 
         response = self._send_payload(payload, max_new_tokens=max_new_tokens)
 
-        # Qwen 3.6 produces <think> blocks by default.  Strip them from
-        # the conversation history so intermediate reasoning (e.g. the
-        # monitor-query step) does not pollute context for later calls.
-        #
-        # When prefill=False (monitor-query generation), also strip <think>
-        # from the *returned* text -- the caller embeds it in the next
-        # prompt and <think> content there confuses the model.
-        #
-        # When prefill=True (controller response), return the full text so
-        # mindstorm._extract_thinking_content() can find the reasoning.
+        # strip <think> blocks from history so intermediate reasoning does
+        # not pollute context; when prefill=False also strip from the
+        # returned text; when prefill=True return the full text so
+        # mindstorm._extract_thinking_content() can find the reasoning
         cleaned = self._THINK_RE.sub("", response).strip()
         payload.append(
             {"role": "assistant",
@@ -1438,7 +1399,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         return response if prefill else cleaned
 
     def _make_client(self) -> str:
-        """Return the base URL, starting the server first if needed."""
+        # return the base URL, starting the server first if needed
         if not self._server_is_alive():
             self._start_server()
         return self.TENSORRT_URL
@@ -1450,8 +1411,8 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         import urllib.request
 
         # convert internal payload to OpenAI chat completions format
-        # TensorRT Edge-LLM crashes with multiple system messages, so we
-        # merge everything into a single system message.
+        # TensorRT Edge-LLM crashes with multiple system messages so
+        # merge everything into a single system message
         messages: list[dict[str, Any]] = []
         system_parts: list[str] = []
         for message in payload:
@@ -1493,7 +1454,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
                     {"role": "assistant", "content": message["content"][0]["text"]}
                 )
 
-        # Emit the single merged system message at the front.
+        # emit the single merged system message at the front
         if system_parts:
             messages.insert(
                 0, {"role": "system", "content": "\n".join(system_parts)}
@@ -1512,6 +1473,11 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         if decoding.get("seed") is not None:
             body["seed"] = decoding["seed"]
 
+        # R3: request per-token logprobs when enabled
+        if self._r3_logprobs_enabled:
+            body["logprobs"] = True
+            body["top_logprobs"] = self._r3_top_logprobs
+
         url = f"{self._client}/v1/chat/completions"
         req = urllib.request.Request(
             url,
@@ -1521,10 +1487,19 @@ class TensorRTQwen27B(AbstractRemoteVLM):
         resp = urllib.request.urlopen(req, timeout=300)
         data = json.loads(resp.read())
 
-        msg = data.get("choices", [{}])[0].get("message", {})
-        # Some OpenAI-compatible servers split reasoning into a separate
-        # field; recombine so the caller sees the full <think>...<result>
-        # output.
+        # R5: capture token usage for step-level logging
+        self._last_usage = data.get("usage") or {}
+
+        # R3: capture logprobs for action-distribution readout
+        choice = data.get("choices", [{}])[0]
+        if self._r3_logprobs_enabled:
+            self._last_logprobs_data = choice.get("logprobs")
+        else:
+            self._last_logprobs_data = None
+
+        msg = choice.get("message", {})
+        # some OpenAI-compatible servers split reasoning into a separate
+        # field; recombine so the caller sees the full output
         reasoning = msg.get("reasoning_content") or ""
         content = msg.get("content") or ""
         if reasoning:
@@ -1542,15 +1517,7 @@ class TensorRTQwen27B(AbstractRemoteVLM):
 
 
 class MockLLM(AbstractLLM):
-    """Mock LLM that returns scripted responses, cycling through them.
-
-    Usage::
-
-        pipeline = MockLLM(responses=["hello", "world"])
-        pipeline("any prompt")   # -> "hello"
-        pipeline("any prompt")   # -> "world"
-        pipeline("any prompt")   # -> "hello"  (cycles)
-    """
+    # mock LLM returning scripted responses; cycles through them
 
     def __init__(
         self,
@@ -1598,7 +1565,7 @@ class MockLLM(AbstractLLM):
 
 
 class MockVLM(AbstractVLM):
-    """Mock VLM that returns scripted responses, accepting an optional image."""
+    # mock VLM returning scripted responses; accepts an optional image
 
     def __init__(
         self,
