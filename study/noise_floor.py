@@ -421,9 +421,18 @@ def _run_controller_only(
     monitor_prompt = "(frozen monitors)"
     monitor_responses_str = "\n".join(frozen_monitor_descs)
 
+    valid = mindstorm._get_valid_actions()
+    example_action = next(
+        (a for a in sorted(valid) if "rotate_left" in a), sorted(valid)[0]
+    )
+    example_forward = next(
+        (a for a in sorted(valid) if "move_forward" in a), sorted(valid)[0]
+    )
     response_prompt = mindstorm.controller_to_response_prompt.format(
         query_for_monitors=monitor_prompt,
         monitor_responses=monitor_responses_str,
+        example_action=example_action,
+        example_forward_action=example_forward,
     )
 
     full_response = mindstorm.pipeline(

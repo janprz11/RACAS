@@ -121,6 +121,9 @@ class AbstractLargeModel(abc.ABC):
     ) -> None:
         pass
 
+    # human-readable label for logging (e.g. "controller", "monitor:cam0")
+    _tag: str = ""
+
     def set_decoding_params(self, params: dict[str, Any] | None) -> None:
         # M5: store explicit decoding parameters (temperature, top_p, seed)
         self._decoding_params = dict(params) if params else dict()
@@ -1255,8 +1258,11 @@ class TensorRTQwen27B(AbstractRemoteVLM):
             "--port", port,
             "--log-level", "info",
         ]
-        # engine limits
+        # engine limits; clear cache so a change in max-input-len or
+        # max-kv-cache-capacity triggers a rebuild instead of silently
+        # reusing a stale engine compiled with smaller limits
         cmd += [
+            "--clear-engine-cache",
             "--max-input-len", cls.TENSORRT_MAX_INPUT_LEN,
             "--max-kv-cache-capacity", cls.TENSORRT_MAX_KV_CACHE,
         ]
@@ -1460,6 +1466,41 @@ class TensorRTQwen27B(AbstractRemoteVLM):
                 0, {"role": "system", "content": "\n".join(system_parts)}
             )
 
+        # debug: log payload size per message and total
+        _log = logging.getLogger(__name__)
+        total_chars = 0
+        for i, msg in enumerate(messages):
+            if msg["role"] == "system":
+                n = len(msg["content"])
+            elif msg["role"] == "assistant":
+                n = len(msg["content"])
+            else:
+                # user messages: sum text parts, count images
+                n = 0
+                imgs = 0
+                for part in msg["content"]:
+                    if part.get("type") == "text":
+                        n += len(part["text"])
+                    elif part.get("type") == "image_url":
+                        imgs += 1
+                if imgs:
+                    _log.debug(
+                        "payload[%d] role=%s chars=%d images=%d",
+                        i, msg["role"], n, imgs,
+                    )
+            if msg["role"] != "user" or not any(
+                p.get("type") == "image_url" for p in msg.get("content", [])
+            ):
+                _log.debug(
+                    "payload[%d] role=%s chars=%d",
+                    i, msg["role"], n,
+                )
+            total_chars += n
+        _log.debug(
+            "[%s] payload total: %d messages, %d chars, max_new_tokens=%d",
+            self._tag or "unknown", len(messages), total_chars, max_new_tokens,
+        )
+
         body: dict[str, Any] = {
             "model": self.MODEL_ID,
             "messages": messages,
@@ -1484,11 +1525,38 @@ class TensorRTQwen27B(AbstractRemoteVLM):
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
-        resp = urllib.request.urlopen(req, timeout=300)
+        try:
+            resp = urllib.request.urlopen(req, timeout=300)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            has_image = any(
+                p.get("type") == "image_url"
+                for m in messages if isinstance(m.get("content"), list)
+                for p in m["content"]
+            )
+            _log.error(
+                "[%s] TensorRT HTTP %d: %s | payload %d bytes, "
+                "%d messages, has_image=%s",
+                self._tag or "unknown", exc.code, err_body[:500],
+                len(json.dumps(body).encode()), len(messages), has_image,
+            )
+            raise
         data = json.loads(resp.read())
 
         # R5: capture token usage for step-level logging
         self._last_usage = data.get("usage") or {}
+        _log.debug(
+            "[%s] response usage: prompt_tokens=%s completion_tokens=%s"
+            " total=%s",
+            self._tag or "unknown",
+            self._last_usage.get("prompt_tokens"),
+            self._last_usage.get("completion_tokens"),
+            self._last_usage.get("total_tokens"),
+        )
 
         # R3: capture logprobs for action-distribution readout
         choice = data.get("choices", [{}])[0]

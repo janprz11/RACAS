@@ -11,6 +11,6 @@
 # Example Response Format
 <think>
 Analysing the situation step by step:
-The forward camera shows an open corridor with no obstacles. The left camera shows shelving, and the right camera shows a wall. The target was last seen to the left based on the environment memory. My previous action was move_forward, which brought me closer to the intersection. Now I should rotate left to face the direction where the target was last observed. An alternative would be to continue forward, but that moves away from the target's known position. Rotating left aligns with the environment memory and is the most efficient next step.
+The forward camera shows an open corridor with no obstacles. The left camera shows shelving, and the right camera shows a wall. The target was last seen to the left based on the environment memory. My previous action was {example_forward_action}, which brought me closer to the intersection. Now I should rotate left to face the direction where the target was last observed. An alternative would be to continue forward, but that moves away from the target's known position. Rotating left aligns with the environment memory and is the most efficient next step.
 </think>
-<result>rotate_left</result>
+<result>{example_action}</result>

@@ -26,6 +26,7 @@ from parse_robot_description import parse_sdf, format_for_llm
 import re
 import time
 from typing import Any
+import urllib.error
 
 # lazy import: PIL requires pillow, which may not be installed on all dev
 # machines; only needed when actually processing images at runtime
@@ -87,6 +88,7 @@ class Mindstorm:
         curator_model_name = config.get("model_curator") or config["model"]
 
         self.pipeline = self._make_pipeline(controller_model_name, config)
+        self.pipeline._tag = "controller"
 
         # R2/M5: per-role decoding parameters; fall back to global "decoding"
         global_decoding = self.config.get("decoding", {}) or {}
@@ -122,6 +124,7 @@ class Mindstorm:
                 self.memory_pipeline = self._make_pipeline(
                     curator_model_name, config
                 )
+            self.memory_pipeline._tag = "curator"
             curator_decoding = self.config.get("decoding_curator") or global_decoding
             self.memory_pipeline.set_decoding_params(curator_decoding)
             self.memory_pipeline.reset(
@@ -330,9 +333,11 @@ class Mindstorm:
         monitor_pipeline.set_decoding_params(monitor_decoding)
 
         for camera_name in camera_names:
+            cloned = monitor_pipeline.clone()
+            cloned._tag = f"monitor:{camera_name}"
             self.monitors[camera_name] = Monitor(
                 camera_name,
-                monitor_pipeline.clone(),
+                cloned,
                 self.monitor_system_prompt,
                 meta_analysis_prompt=self.meta_analysis_prompt,
                 upscale_models=upscale_models,
@@ -363,7 +368,25 @@ class Mindstorm:
 
     def __call__(self, query: str | None = None) -> str:
         if query is None:
-            query = self.default_query
+            valid = self._get_valid_actions()
+            query = self.default_query.format(
+                example_rotate_left=next(
+                    (a for a in sorted(valid) if "rotate_left" in a),
+                    "rotate_left",
+                ),
+                example_rotate_right=next(
+                    (a for a in sorted(valid) if "rotate_right" in a),
+                    "rotate_right",
+                ),
+                example_forward=next(
+                    (a for a in sorted(valid) if "move_forward" in a),
+                    "move_forward",
+                ),
+                example_backward=next(
+                    (a for a in sorted(valid) if "move_backward" in a),
+                    "move_backward",
+                ),
+            )
 
         # M1: join any in-flight memory updates before building the prompt;
         # this is the curator barrier --the controller always sees the
@@ -401,9 +424,12 @@ class Mindstorm:
         )
         self.pipeline.reset(system_prompt=updated_system_prompt, use_history=True)
 
-        # generate a visual query and collect responses from each monitor
+        # generate a visual query and collect responses from each monitor;
+        # cap at 1024 tokens -- a well-formed query is 1-3 paragraphs; without
+        # the cap the model occasionally dumps 17K chars of bare reasoning
+        # which inflates the next pipeline call past the engine input limit
         monitor_prompt = self.pipeline(
-            self.controller_to_monitor_prompt, max_new_tokens=8192
+            self.controller_to_monitor_prompt, max_new_tokens=1024
         )
         # query all monitors concurrently; each owns its pipeline clone and
         # runs statelessly, so the calls are independent
@@ -461,9 +487,20 @@ class Mindstorm:
 
         # aggregate responses and generate final output
         monitor_responses_str = "\n".join(monitor_responses)
+        # pick example actions from the tools definition so the
+        # response prompt example matches the actual action set
+        valid = self._get_valid_actions()
+        example_action = next(
+            (a for a in sorted(valid) if "rotate_left" in a), sorted(valid)[0]
+        )
+        example_forward = next(
+            (a for a in sorted(valid) if "move_forward" in a), sorted(valid)[0]
+        )
         response_prompt = self.controller_to_response_prompt.format(
             query_for_monitors=monitor_prompt,
             monitor_responses=monitor_responses_str,
+            example_action=example_action,
+            example_forward_action=example_forward,
         )
         cprint(f"Monitor responses: {monitor_responses_str}\n", color=CYAN)
 
@@ -647,7 +684,17 @@ class Mindstorm:
                     "Parse re-ask %d/%d: no valid action in response",
                     attempt, max_reasks,
                 )
-                retry_response = self.pipeline(reask_prompt, max_new_tokens=8192)
+                try:
+                    retry_response = self.pipeline(reask_prompt, max_new_tokens=8192)
+                except urllib.error.HTTPError as e:
+                    if e.code == 413:
+                        logger.warning(
+                            "Parse re-ask %d/%d: 413 input too large, "
+                            "skipping remaining re-asks",
+                            attempt, max_reasks,
+                        )
+                        break
+                    raise
 
                 # update thinking if the re-ask produced new reasoning
                 think_content = self._extract_thinking_content(retry_response)

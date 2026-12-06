@@ -79,6 +79,9 @@ def call_with_api_retry(fn: Callable[[], Any], attempts: int, delay: float) -> A
         try:
             return fn()
         except _TRANSIENT_API_ERRORS as e:
+            # 413 means the payload is too large; retrying will not help
+            if isinstance(e, urllib.error.HTTPError) and e.code == 413:
+                raise
             if attempt >= attempts:
                 raise
             # M8: log every API retry for determinism audit
@@ -1017,12 +1020,13 @@ class Brain:
                     except ValueError as e:
                         if "parse_failure" in str(e):
                             cprint(
-                                f"[PARSE] slot {i} terminated: {e}",
+                                f"[PARSE] slot {i} episode ending: {e}",
                                 color=YELLOW, flush=True,
                             )
                             interface.slots[i].task_completed = True
                             interface.slots[i].completion_reason = "parse_failure"
-                            active.discard(i)
+                            # don't discard -- let the termination/recycle
+                            # block below handle it like any other ending
                             continue
                         raise
                     # wait for this agent's background memory update before
@@ -1035,6 +1039,7 @@ class Brain:
                 # 3. Execute: serial over K slots
                 cprint("[DEBUG] 3. Executing commands...", color=GRAY, flush=True)
                 exec_times: dict[int, float] = {}
+                slot_task_infos: dict[int, dict | None] = {}
                 for i in sorted(active):
                     if i not in responses:
                         continue
@@ -1058,6 +1063,7 @@ class Brain:
                     if tasks[i] is not None:
                         gt = interface.get_ground_truth(i)
                         _task_info = tasks[i].step(gt)
+                    slot_task_infos[i] = _task_info
 
                     # 5. Logging per slot
                     if save_logs and i in slot_jsonl_paths:
@@ -1155,57 +1161,93 @@ class Brain:
                         rec.set("action_history", list(agents[i]._action_history))
                         slot_step_loggers[i].write_step(rec)
 
-                    # 6. Check termination and recycle
+                # 6. Check termination and recycle (all active slots,
+                #    not just those with responses -- parse_failure slots
+                #    need recycling too)
+                _slots_to_discard: list[int] = []
+                for i in sorted(active):
                     cprint(f"[DEBUG] 6. slot {i}: checking termination...", color=GRAY, flush=True)
                     terminated = False
-                    if _task_info is not None and _task_info["is_terminated"]:
+                    _task_info_i = slot_task_infos.get(i)
+                    if _task_info_i is not None and _task_info_i["is_terminated"]:
                         terminated = True
                     elif interface.slots[i].task_completed:
                         terminated = True
 
-                    if terminated:
-                        slot_step_counts[i].append(global_steps[i])
+                    if not terminated:
+                        continue
+
+                    # determine termination reason
+                    reason = (
+                        _task_info_i.get("termination_reason", "completed")
+                        if _task_info_i else
+                        interface.slots[i].completion_reason or "completed"
+                    )
+
+                    slot_step_counts[i].append(global_steps[i])
+                    cprint(
+                        f"R11b: slot {i} episode {slot_episode_count[i]} "
+                        f"done at step {global_steps[i]} ({reason})",
+                        color=BLUE, flush=True,
+                    )
+
+                    # write episode summary
+                    if save_logs and i in slot_step_loggers:
+                        slot_step_loggers[i].write_summary(EpisodeSummary(
+                            run_id=f"{os.path.basename(run_log_dir)}_slot{i}",
+                            outcome=reason,
+                            termination_reason=reason,
+                            steps=global_steps[i],
+                            censored=False,
+                            initial_state={
+                                "episode_seed": slot_episode_seeds[i],
+                                "slot_id": i,
+                            },
+                        ))
+
+                    # rename episode folder with reason suffix for
+                    # non-success endings (parse_failure, budget, etc.)
+                    if (
+                        save_logs
+                        and reason not in ("completed", "goal")
+                        and i in slot_log_dirs
+                    ):
+                        old_dir = slot_log_dirs[i]
+                        new_dir = old_dir + f"_{reason}"
+                        try:
+                            os.rename(old_dir, new_dir)
+                            slot_log_dirs[i] = new_dir
+                            cprint(
+                                f"R11b: renamed {os.path.basename(old_dir)} "
+                                f"-> {os.path.basename(new_dir)}",
+                                color=GRAY, flush=True,
+                            )
+                        except OSError as rename_err:
+                            cprint(
+                                f"WARNING: could not rename {old_dir}: "
+                                f"{rename_err}",
+                                color=YELLOW, flush=True,
+                            )
+
+                    if (
+                        recycle
+                        and slot_episode_count[i] < num_episodes
+                    ):
+                        global_steps[i] = 0
+                        _reset_slot(i)
+                        # new log directory for the recycled episode
+                        if save_logs and run_log_dir is not None:
+                            _init_slot_log(i, slot_episode_count[i])
                         cprint(
-                            f"R11b: slot {i} episode {slot_episode_count[i]} "
-                            f"done at step {global_steps[i]}",
+                            f"R11b: slot {i} recycled -> episode "
+                            f"{slot_episode_count[i]}",
                             color=BLUE, flush=True,
                         )
+                    else:
+                        _slots_to_discard.append(i)
 
-                        # write episode summary
-                        if save_logs and i in slot_step_loggers:
-                            reason = (
-                                _task_info.get("termination_reason", "completed")
-                                if _task_info else
-                                interface.slots[i].completion_reason or "completed"
-                            )
-                            slot_step_loggers[i].write_summary(EpisodeSummary(
-                                run_id=f"{os.path.basename(run_log_dir)}_slot{i}",
-                                outcome=reason,
-                                termination_reason=reason,
-                                steps=global_steps[i],
-                                censored=False,
-                                initial_state={
-                                    "episode_seed": slot_episode_seeds[i],
-                                    "slot_id": i,
-                                },
-                            ))
-
-                        if (
-                            recycle
-                            and slot_episode_count[i] < num_episodes
-                        ):
-                            global_steps[i] = 0
-                            _reset_slot(i)
-                            # new log directory for the recycled episode
-                            if save_logs and run_log_dir is not None:
-                                _init_slot_log(i, slot_episode_count[i])
-                            cprint(
-                                f"R11b: slot {i} recycled -> episode "
-                                f"{slot_episode_count[i]}",
-                                color=BLUE, flush=True,
-                            )
-                        else:
-                            active.discard(i)
+                for i in _slots_to_discard:
+                    active.discard(i)
 
                 cprint(f"[DEBUG] end of loop iter {_loop_iter}", color=GRAY, flush=True)
                 time.sleep(self.config.get("sleep", 0))

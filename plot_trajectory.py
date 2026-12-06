@@ -185,12 +185,25 @@ def draw_obstacle(ax: plt.Axes, info: dict) -> None:
 
 def plot(log_dir: Path, slots: list[int] | None = None,
          scene_prims: Path | None = None) -> None:
-    # discover available slots
-    all_slots = sorted(
-        int(p.name.split("_")[1])
-        for p in log_dir.iterdir()
-        if p.is_dir() and p.name.startswith("slot_")
-    )
+    # discover available slot directories; supports both old naming
+    # (slot_0/) and multi-episode naming (slot_0_ep1/, slot_0_ep2/, ...)
+    import re
+    _slot_re = re.compile(r"^slot_(\d+)(?:_ep(\d+))?$")
+    slot_dirs: dict[int, list[Path]] = {}
+    for p in log_dir.iterdir():
+        if not p.is_dir():
+            continue
+        m = _slot_re.match(p.name)
+        if m is None:
+            continue
+        sid = int(m.group(1))
+        ep = int(m.group(2)) if m.group(2) else 0
+        slot_dirs.setdefault(sid, []).append(p)
+    # sort episode dirs within each slot by name so ep1 < ep2 < ...
+    for sid in slot_dirs:
+        slot_dirs[sid].sort(key=lambda p: p.name)
+
+    all_slots = sorted(slot_dirs.keys())
     if slots is not None:
         all_slots = [s for s in all_slots if s in slots]
 
@@ -222,44 +235,55 @@ def plot(log_dir: Path, slots: list[int] | None = None,
     for info in obstacles:
         draw_obstacle(ax, info)
 
-    # plot each slot trajectory
+    # plot each slot trajectory (all episodes concatenated per slot)
     warehouse_bbox = None
     for idx, slot_id in enumerate(all_slots):
-        slot_dir = log_dir / f"slot_{slot_id}"
-        xs, ys, yaws, target_xy, slot_bbox = load_slot_trajectory(
-            slot_dir, slot_id, slot_spacing
-        )
-        if warehouse_bbox is None and slot_bbox is not None:
-            warehouse_bbox = slot_bbox
+        dirs = slot_dirs[slot_id]
         c = colours[idx % len(colours)]
+        total_steps = 0
 
-        # trajectory line
-        ax.plot(xs, ys, "-", color=c, linewidth=1.5, alpha=0.8,
-                label=f"Slot {slot_id} ({len(xs)} steps)")
+        for ep_idx, ep_dir in enumerate(dirs):
+            xs, ys, yaws, target_xy, slot_bbox = load_slot_trajectory(
+                ep_dir, slot_id, slot_spacing
+            )
+            if not xs:
+                continue
+            if warehouse_bbox is None and slot_bbox is not None:
+                warehouse_bbox = slot_bbox
+            total_steps += len(xs)
 
-        # start marker
-        ax.plot(xs[0], ys[0], "o", color=c, markersize=8, zorder=5)
-        ax.annotate(f"S{slot_id} start", (xs[0], ys[0]),
-                    fontsize=7, color=c,
-                    textcoords="offset points", xytext=(5, 5))
+            # trajectory line; label only on first episode
+            label = (f"Slot {slot_id}" if ep_idx == 0 else None)
+            ax.plot(xs, ys, "-", color=c, linewidth=1.5, alpha=0.8,
+                    label=label)
 
-        # end marker
-        ax.plot(xs[-1], ys[-1], "s", color=c, markersize=8, zorder=5)
+            # start marker
+            ax.plot(xs[0], ys[0], "o", color=c, markersize=6, zorder=5)
 
-        # heading arrows every few steps
-        step = max(1, len(xs) // 10)
-        for i in range(0, len(xs), step):
-            dx = 0.25 * math.cos(math.radians(yaws[i]))
-            dy = 0.25 * math.sin(math.radians(yaws[i]))
-            ax.arrow(xs[i], ys[i], dx, dy,
-                     head_width=0.1, head_length=0.05,
-                     fc=c, ec=c, alpha=0.6)
+            # end marker
+            ax.plot(xs[-1], ys[-1], "s", color=c, markersize=6, zorder=5)
 
-        # target
-        if target_xy:
-            ax.plot(*target_xy, "*", color="red", markersize=15, zorder=10)
-            ax.annotate("Target", target_xy, fontsize=8, color="red",
-                        textcoords="offset points", xytext=(8, -8))
+            # heading arrows every few steps
+            step = max(1, len(xs) // 10)
+            for i in range(0, len(xs), step):
+                dx = 0.25 * math.cos(math.radians(yaws[i]))
+                dy = 0.25 * math.sin(math.radians(yaws[i]))
+                ax.arrow(xs[i], ys[i], dx, dy,
+                         head_width=0.1, head_length=0.05,
+                         fc=c, ec=c, alpha=0.6)
+
+            # target
+            if target_xy:
+                ax.plot(*target_xy, "*", color="red", markersize=15,
+                        zorder=10)
+
+        # update legend label with total step count
+        for line in ax.get_lines():
+            if line.get_label() == f"Slot {slot_id}":
+                n_eps = len(dirs)
+                line.set_label(
+                    f"Slot {slot_id} ({n_eps} eps, {total_steps} steps)"
+                )
 
     # draw warehouse walls; use runtime bbox if logged, else hardcoded bounds
     if warehouse_bbox is not None:
@@ -281,14 +305,14 @@ def plot(log_dir: Path, slots: list[int] | None = None,
 
     ax.set_xlabel("X (m)")
     ax.set_ylabel("Y (m)")
-    ax.set_title(f"Top-View Trajectory — {log_dir.name}")
+    ax.set_title(f"Top-View Trajectory -- {log_dir.name}")
     ax.set_aspect("equal")
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(True, alpha=0.3)
 
     out_path = log_dir / "trajectory_map.png"
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
-    print(f"Saved → {out_path}")
+    print(f"Saved -> {out_path}")
     plt.show()
 
 

@@ -14,7 +14,7 @@ sim_graph_path: "/Graphs/differential_controller"
 # batched episode settings
 batch:
     enabled: true
-    k: 2
+    k: 8
     slot_spacing: 100.0
     slot_prefix: "slot_{i}"
     recycle_episodes: true
@@ -46,7 +46,7 @@ action_readout:
 
 num_episodes: 10
 episode_seed: ~
-runtime: 1440
+runtime: 2880
 sleep: 0
 debug: false
 save_logs: true

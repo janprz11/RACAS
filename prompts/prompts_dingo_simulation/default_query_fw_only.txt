@@ -6,7 +6,7 @@ The fire extinguisher is mounted on a wall. It may be obscured from certain angl
 
 # Exploration Guidance
 - If the target is not visible, devise your own exploration strategy based on the provided descriptions of what the camera observes
-- Choosing opposing actions consecutively (e.g. rotate_left then rotate_right, or move_forward then move_backward) returns the robot to its prior state and provides no new information — avoid this
+- Choosing opposing actions consecutively (e.g. {example_rotate_left} then {example_rotate_right}, or {example_forward} then {example_backward}) returns the robot to its prior state and provides no new information -- avoid this
 - Review the history of actions taken and their described outcomes to track which directions and areas have already been explored, and prioritize unexplored regions
 
 # Motion Considerations
