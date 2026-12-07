@@ -1,0 +1,28 @@
+defaults:
+    - Dingo_simulation_batched
+    - _self_
+
+# Point to the user's preset USD scene (override per-condition).
+sim_usd_path: "/path/to/evaluation_scene.usd"
+
+# Disable both proximity termination checks so episodes run to step budget.
+# Interface-level: d <= 0 is never true for positive Euclidean distance.
+sim_proximity_threshold: 0
+# Task-level: rho > 0 is always true so is_success() never fires.
+task:
+    type: "visual_approach"
+    goal_distance: 0
+    task_step_budget: 150
+    initial_conditions:
+        use_scene_positions: true
+        randomize_target: false
+
+# 2 seeds per condition; each USD has starts baked in, so run 2 episodes
+# per slot (each with a different decoding seed but same physical start).
+num_episodes: 2
+episode_seed: 1000
+
+batch:
+    enabled: true
+    k: 8
+    recycle_episodes: true

@@ -136,6 +136,11 @@ class VisualApproach(Task):
         rng: random.Random | None = None,
         exclusion_zones: list[dict[str, float]] | None = None,
     ) -> dict[str, Any]:
+        # When use_scene_positions is set, skip random sampling and let the
+        # USD scene's preset positions be used as-is.
+        if self.ic.get("use_scene_positions", False):
+            return {"robot_pose": None, "target_pose": None}
+
         if rng is None:
             rng = random.Random()
         x_min = float(self.ic.get("robot_x_min", -5.0))

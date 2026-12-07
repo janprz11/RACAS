@@ -71,6 +71,7 @@ _TRANSIENT_API_ERRORS = (
     urllib.error.URLError,      # TensorRT / local server timeouts
     ConnectionError,            # connection refused / reset
     RuntimeError,               # TensorRT "returned no content"
+    TimeoutError,               # bare socket timeout (not wrapped by urllib)
 )
 
 
@@ -873,54 +874,69 @@ class Brain:
             slot_episode_seeds[i] = seed
             if tasks[i] is not None:
                 tasks[i].reset()
-                for spawn_attempt in range(_MAX_SPAWN_RETRIES):
-                    ic = tasks[i].sample_initial_conditions(
-                        random.Random(seed + spawn_attempt * 1000),
-                        exclusion_zones=obstacle_zones,
-                    )
-                    rp = ic.get("robot_pose")
-                    if rp:
+                ic = tasks[i].sample_initial_conditions(
+                    random.Random(seed),
+                    exclusion_zones=obstacle_zones,
+                )
+                rp = ic.get("robot_pose")
+                tp = ic.get("target_pose")
+                if rp is not None:
+                    # Random IC sampling -- spawn-retry loop to avoid
+                    # out-of-bounds or obstacle collisions after settling.
+                    for spawn_attempt in range(_MAX_SPAWN_RETRIES):
+                        if spawn_attempt > 0:
+                            ic = tasks[i].sample_initial_conditions(
+                                random.Random(seed + spawn_attempt * 1000),
+                                exclusion_zones=obstacle_zones,
+                            )
+                            rp = ic.get("robot_pose")
+                            tp = ic.get("target_pose")
                         pos = rp.get("position", {})
                         cprint(
                             f"R11b: slot {i} spawn at "
                             f"({pos.get('x', 0):.2f}, {pos.get('y', 0):.2f})",
                             color=BLUE, flush=True,
                         )
-                    interface.reset_state(
-                        i,
-                        robot_pose=rp,
-                        target_pose=ic.get("target_pose"),
-                    )
-                    # Accept if the post-settle position is in-bounds
-                    # and not inside an obstacle (don't care about drift
-                    # from the sampled position).
-                    if _post_settle_ok(i):
-                        gt = interface.get_ground_truth(i)
-                        ap = gt.get("robot_pose", {}).get("position", {})
-                        ox = interface.slots[i].origin_offset.get("x", 0.0)
-                        cprint(
-                            f"R11b: slot {i} settled at "
-                            f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f})",
-                            color=BLUE, flush=True,
+                        interface.reset_state(
+                            i,
+                            robot_pose=rp,
+                            target_pose=tp,
                         )
-                        break
+                        if _post_settle_ok(i):
+                            gt = interface.get_ground_truth(i)
+                            ap = gt.get("robot_pose", {}).get("position", {})
+                            ox = interface.slots[i].origin_offset.get("x", 0.0)
+                            cprint(
+                                f"R11b: slot {i} settled at "
+                                f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f})",
+                                color=BLUE, flush=True,
+                            )
+                            break
+                        else:
+                            gt = interface.get_ground_truth(i)
+                            ap = gt.get("robot_pose", {}).get("position", {})
+                            ox = interface.slots[i].origin_offset.get("x", 0.0)
+                            cprint(
+                                f"WARNING: slot {i} post-settle position "
+                                f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f}) "
+                                f"out of bounds or in obstacle "
+                                f"(attempt {spawn_attempt + 1}) --retrying",
+                                color=YELLOW, flush=True,
+                            )
                     else:
-                        gt = interface.get_ground_truth(i)
-                        ap = gt.get("robot_pose", {}).get("position", {})
-                        ox = interface.slots[i].origin_offset.get("x", 0.0)
                         cprint(
-                            f"WARNING: slot {i} post-settle position "
-                            f"({ap.get('x',0) - ox:.2f}, {ap.get('y',0):.2f}) "
-                            f"out of bounds or in obstacle "
-                            f"(attempt {spawn_attempt + 1}) --retrying",
+                            f"WARNING: slot {i} failed all {_MAX_SPAWN_RETRIES} "
+                            f"spawn attempts --using last position",
                             color=YELLOW, flush=True,
                         )
                 else:
+                    # Scene positions: reset physics without teleporting.
+                    # The robot and target stay at their USD-preset poses.
                     cprint(
-                        f"WARNING: slot {i} failed all {_MAX_SPAWN_RETRIES} "
-                        f"spawn attempts --using last position",
-                        color=YELLOW, flush=True,
+                        f"R11b: slot {i} using scene-preset position",
+                        color=BLUE, flush=True,
                     )
+                    interface.reset_state(i)
             else:
                 interface.reset_state(i)
             agents[i].reset_state(registry_dict={}, step=0)
