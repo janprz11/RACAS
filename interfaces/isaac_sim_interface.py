@@ -40,6 +40,11 @@ class IsaacSimInterface:
         self._reset_frame_counter()
         self._last_inference_wall_s: float | None = None
 
+        # collision detection
+        self._collision_flag = False
+        self._last_collision_detected = False
+        self._contact_sub = None
+
         self._initialize_simulation()
 
         # record initial distance before any instructions
@@ -128,6 +133,7 @@ class IsaacSimInterface:
         print(f"Timeline playing: {self.timeline.is_playing()}", flush=True)
         self._setup_robot()
         self._setup_proximity_check()
+        self._setup_contact_reporting()
 
         print("Isaac Sim initialized successfully", flush=True)
 
@@ -391,6 +397,62 @@ class IsaacSimInterface:
         if self.proximity_enabled:
             print("Proximity check: enabled", flush=True)
 
+    def _setup_contact_reporting(self) -> None:
+        """Enable PhysX contact reports on robot prims and subscribe."""
+        self._floor_prim_names = ("GroundPlane", "SM_floor", "FloorDecal")
+        try:
+            from pxr import Usd, PhysxSchema
+
+            if self.robot_body_path:
+                robot_root_path = self.robot_body_path.rsplit("/", 1)[0]
+                self._robot_root_path = robot_root_path
+                robot_root = self.stage.GetPrimAtPath(robot_root_path)
+                if robot_root.IsValid():
+                    for child in Usd.PrimRange(robot_root):
+                        if not child.HasAPI(PhysxSchema.PhysxContactReportAPI):
+                            PhysxSchema.PhysxContactReportAPI.Apply(child)
+                    print(
+                        f"Contact reporting enabled on {robot_root_path}",
+                        flush=True,
+                    )
+
+            from omni.physx import get_physx_simulation_interface
+            self._contact_sub = (
+                get_physx_simulation_interface()
+                .subscribe_contact_report_events(self._on_contact_report)
+            )
+            print("R-COLL: PhysX contact reporting active", flush=True)
+        except (ImportError, AttributeError) as e:
+            self._contact_sub = None
+            self._robot_root_path = None
+            print(
+                f"R-COLL: contact reporting unavailable ({e}); "
+                f"collision detection disabled",
+                flush=True,
+            )
+
+    def _on_contact_report(self, contact_headers, contact_data) -> None:
+        """PhysX contact callback -- set collision flag on robot contact."""
+        from pxr import PhysicsSchemaTools
+
+        if not self._robot_root_path:
+            return
+        for header in contact_headers:
+            actor0 = str(PhysicsSchemaTools.intToSdfPath(header.actor0))
+            actor1 = str(PhysicsSchemaTools.intToSdfPath(header.actor1))
+
+            if actor0.startswith(self._robot_root_path):
+                other_path = actor1
+            elif actor1.startswith(self._robot_root_path):
+                other_path = actor0
+            else:
+                continue
+
+            if any(name in other_path for name in self._floor_prim_names):
+                continue
+
+            self._collision_flag = True
+
     def _setup_robot(self) -> None:
         # look up the action graph and bind movement variables
         import omni.graph.core as og
@@ -470,6 +532,9 @@ class IsaacSimInterface:
         if action_def is None:
             return f"Unknown command: {command}"
 
+        # clear collision flag before action
+        self._collision_flag = False
+
         # R10: record pose before action
         gt_before = self.get_ground_truth()
         before_pose = gt_before.get("robot_pose")
@@ -478,6 +543,9 @@ class IsaacSimInterface:
         result = self._run_action(
             action_def["var"], action_def["label"], action_def["steps"]
         )
+
+        # read collision flag (covers action frames + settle frames)
+        self._last_collision_detected = self._collision_flag
 
         # R10: record pose after action and compute physical magnitude
         gt_after = self.get_ground_truth()
@@ -648,6 +716,8 @@ class IsaacSimInterface:
 
         # settle status from last action
         gt["settle_status"] = getattr(self, "_last_settle_status", None)
+
+        gt["collision_detected"] = self._last_collision_detected
 
         return gt
 

@@ -566,6 +566,10 @@ class Brain:
                             target_pose=gt_log.get("target_pose"),
                             landmark_poses=gt_log.get("landmark_poses"),
                         )
+                        rec.set(
+                            "collision_detected",
+                            gt_log.get("collision_detected", False),
+                        )
 
                     rec.set_state(
                         registry_snapshot=mindstorm.landmark_memory.to_dict(),
@@ -1099,6 +1103,9 @@ class Brain:
                             entry["action_magnitude"] = mag
                         if _task_info is not None:
                             entry["task"] = _task_info
+                        entry["collision_detected"] = (
+                            interface.slots[i].last_collision_detected
+                        )
                         entry.update(li)
                         self._append_jsonl(slot_jsonl_paths[i], entry)
 
@@ -1154,6 +1161,10 @@ class Brain:
                                 lbl: _to_local(lp, i)
                                 for lbl, lp in (gt_log.get("landmark_poses") or {}).items()
                             },
+                        )
+                        rec.set(
+                            "collision_detected",
+                            gt_log.get("collision_detected", False),
                         )
                         rec.set_state(
                             registry_snapshot=agents[i].landmark_memory.to_dict(),

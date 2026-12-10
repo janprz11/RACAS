@@ -104,6 +104,7 @@ class SlotState:
     last_before_pose: dict | None = None
     last_after_pose: dict | None = None
     last_action_magnitude: dict[str, float] | None = None
+    last_collision_detected: bool = False
 
     # slot origin offset (added to IC poses for spatial separation)
     origin_offset: dict[str, float] = dataclasses.field(
@@ -117,6 +118,7 @@ class SlotState:
         self.step_count = 0
         self.distances = []
         self.last_settle_status = None
+        self.last_collision_detected = False
         self.reset_frame_counter()
 
     def reset_frame_counter(self) -> None:
@@ -183,6 +185,20 @@ class BatchedIsaacSimInterface:
             self.slots.append(slot)
             self._setup_slot(slot)
 
+        # collision detection via PhysX contact reporting
+        self._collision_flags: dict[int, bool] = {
+            i: False for i in range(self.k)
+        }
+        self._robot_path_to_slot: dict[str, int] = {}
+        for slot in self.slots:
+            if slot.robot_body_path:
+                # e.g. /slot_0/Environment/dingo/base_link -> /slot_0/Environment/dingo
+                robot_root = slot.robot_body_path.rsplit("/", 1)[0]
+                self._robot_path_to_slot[robot_root] = slot.slot_id
+        self._floor_prim_names = ("GroundPlane", "SM_floor", "FloorDecal")
+        self._contact_sub = None
+        self._setup_contact_reporting()
+
     def _initialize_simulation(self) -> None:
         # start SimulationApp and load the USD stage once for all slots
         from isaacsim import SimulationApp
@@ -230,7 +246,7 @@ class BatchedIsaacSimInterface:
 
         self.stage = omni.usd.get_context().get_stage()
         if self.config.get("debug", False):
-            from tools.dump_scene_prims import dump_prims
+            from dump_scene_prims import dump_prims
             dump_prims(self.stage)
 
         if not self.stage.GetPrimAtPath("/DistantLight"):
@@ -411,6 +427,105 @@ class BatchedIsaacSimInterface:
         # warmup: run once for all slots at the end of full setup
         # (called by __init__ after all slots are set up)
 
+    # -------------------------------------------------------------------
+    # collision detection via PhysX contact reporting
+    # -------------------------------------------------------------------
+
+    def _setup_contact_reporting(self) -> None:
+        """Enable PhysX contact reports on robot prims and subscribe."""
+        print(
+            f"R-COLL: robot_path_to_slot = {self._robot_path_to_slot}",
+            flush=True,
+        )
+        try:
+            from pxr import Usd, PhysxSchema
+
+            # apply PhysxContactReportAPI to all robot body prims so PhysX
+            # fires contact events for them
+            for slot in self.slots:
+                if not slot.robot_body_path:
+                    continue
+                robot_root_path = slot.robot_body_path.rsplit("/", 1)[0]
+                robot_root = self.stage.GetPrimAtPath(robot_root_path)
+                if not robot_root.IsValid():
+                    print(
+                        f"  slot {slot.slot_id}: robot root prim "
+                        f"{robot_root_path} not valid -- skipping",
+                        flush=True,
+                    )
+                    continue
+                n_applied = 0
+                for child in Usd.PrimRange(robot_root):
+                    if not child.HasAPI(PhysxSchema.PhysxContactReportAPI):
+                        PhysxSchema.PhysxContactReportAPI.Apply(child)
+                    n_applied += 1
+                print(
+                    f"  slot {slot.slot_id}: contact reporting enabled on "
+                    f"{robot_root_path} ({n_applied} prims)",
+                    flush=True,
+                )
+
+            from omni.physx import get_physx_simulation_interface
+            self._contact_sub = (
+                get_physx_simulation_interface()
+                .subscribe_contact_report_events(self._on_contact_report)
+            )
+            print("R-COLL: PhysX contact reporting active", flush=True)
+        except Exception as e:
+            self._contact_sub = None
+            print(
+                f"R-COLL: contact reporting unavailable "
+                f"({type(e).__name__}: {e}); collision detection disabled",
+                flush=True,
+            )
+
+    @staticmethod
+    def _decode_actor_path(actor) -> str:
+        """Decode a contact header actor field to a USD prim path string."""
+        from pxr import PhysicsSchemaTools
+        # actor is an encoded int pair; intToSdfPath returns an Sdf.Path
+        return str(PhysicsSchemaTools.intToSdfPath(actor))
+
+    def _on_contact_report(self, contact_headers, contact_data) -> None:
+        """PhysX contact callback -- set collision flag for affected slots."""
+        try:
+            self._on_contact_report_inner(contact_headers)
+        except Exception as e:
+            if not hasattr(self, "_contact_error_logged"):
+                self._contact_error_logged = True
+                print(
+                    f"R-COLL: callback error ({type(e).__name__}: {e})",
+                    flush=True,
+                )
+
+    def _on_contact_report_inner(self, contact_headers) -> None:
+
+        for header in contact_headers:
+            actor0 = self._decode_actor_path(header.actor0)
+            actor1 = self._decode_actor_path(header.actor1)
+
+            # determine which slot this contact involves
+            slot_id = None
+            other_path = None
+            for robot_prefix, sid in self._robot_path_to_slot.items():
+                if actor0.startswith(robot_prefix):
+                    slot_id = sid
+                    other_path = actor1
+                    break
+                if actor1.startswith(robot_prefix):
+                    slot_id = sid
+                    other_path = actor0
+                    break
+
+            if slot_id is None:
+                continue
+
+            # filter out floor/ground contacts
+            if any(name in other_path for name in self._floor_prim_names):
+                continue
+
+            self._collision_flags[slot_id] = True
+
     def warmup(self) -> None:
         # warm up all cameras across all slots
         import numpy as np
@@ -521,6 +636,9 @@ class BatchedIsaacSimInterface:
         if action_def is None:
             return f"Unknown command: {command}"
 
+        # clear collision flag before action
+        self._collision_flags[slot_id] = False
+
         # record pose before action
         gt_before = self.get_ground_truth(slot_id)
         slot.last_before_pose = gt_before.get("robot_pose")
@@ -542,6 +660,9 @@ class BatchedIsaacSimInterface:
         settle_cfg = self.config.get("settle", {}) or {}
         if settle_cfg.get("enabled", False):
             self._wait_for_settle(slot, settle_cfg)
+
+        # read collision flag (covers action frames + settle frames)
+        slot.last_collision_detected = self._collision_flags[slot_id]
 
         # record pose after action
         gt_after = self.get_ground_truth(slot_id)
@@ -723,6 +844,7 @@ class BatchedIsaacSimInterface:
         # distance
         gt["distance_to_target"] = self.get_distance_to_target(slot_id)
         gt["settle_status"] = slot.last_settle_status
+        gt["collision_detected"] = slot.last_collision_detected
 
         return gt
 
@@ -1069,6 +1191,7 @@ class BatchedIsaacSimInterface:
 
     def close(self) -> None:
         print("R11b: Closing Isaac Sim...", flush=True)
+        self._contact_sub = None
         if self.simulation_app is not None:
             self.simulation_app.close()
             self.simulation_app = None
